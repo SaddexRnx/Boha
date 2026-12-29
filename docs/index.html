@@ -30,7 +30,7 @@
 <div class="stage"><canvas role="img" aria-label="Thousands of requests streaming into boha and leaving as one steady line"></canvas></div>
 <section class="pad hero">
 <div><h1>10 million HTTP requests in under 5&nbsp;MB of memory</h1>
-<p class="lead">boha sends your web server thousands of pretend visitors, then tells you how it coped. It’s the core of <a href="https://github.com/hatoo/oha">oha</a>, rebuilt from Rust in <a href="https://github.com/anomalyco/blood">Blood</a>, and its memory stays flat however long you run it.</p></div>
+<p class="lead">boha sends your web server thousands of pretend visitors, then tells you how it coped. It works with HTTP and HTTPS sites, including HTTP/2. It’s the core of <a href="https://github.com/hatoo/oha">oha</a>, rebuilt from Rust in <a href="https://github.com/anomalyco/blood">Blood</a>, and its memory stays flat however long you run it.</p></div>
 <p class="cta"><a class="btn red" href="#install">Get started</a><a class="btn" href="#race">Watch the race</a></p>
 </section>
 <section class="pad split live">
@@ -73,7 +73,7 @@
 <tr><th scope="row">hey</th><td>47,366</td><td>43,593</td><td>46,253</td><td>92.5 MB</td></tr>
 <tr><th scope="row">k6</th><td>28,957</td><td>24,173</td><td>27,744</td><td>95.8 MB</td></tr>
 </tbody></table></div>
-<p class="note">Medians of 5 rounds. k6 runs test scripts, so it does more work for each request.</p>
+<p class="note">Version 0.1.0, medians of 5 rounds. k6 runs test scripts, so it does more work for each request.</p>
 <h3>With HTTP/2</h3>
 <div class="scroll" tabindex="0" role="region" aria-label="boha and five others with HTTP/2"><table><thead><tr><th scope="col">Tool</th><th scope="col">Requests per second</th><th scope="col">Memory</th></tr></thead><tbody>
 <tr class=me><th scope="row">boha</th><td>217,299</td><td>4.9 MB</td></tr>
@@ -113,7 +113,7 @@
 </section>
 <section class="pad race" id="race">
 <h2>The race</h2>
-<p class="intro">A real recording at real speed: one run each, one after the other, counted by the server. boha reached 3 million requests in 7.7 seconds. The next fastest, wrk, took 11.9.</p>
+<p class="intro">A real recording of version 0.1.0 at real speed: one run each, one after the other, counted by the server. boha reached 3 million requests in 7.7 seconds. The next fastest, wrk, took 11.9.</p>
 <video controls muted playsinline preload="none" poster="race.jpg" width="1280" height="720"><source src="race.mp4" type="video/mp4"></video>
 </section>
 <section class="pad engine" id="engine">
@@ -162,6 +162,6 @@ cd Boha
 ./boha-linux-x64 -n 10000 -c 50 http://localhost:3000/</pre><button type="button" id="copy">Copy commands</button></div>
 </section>
 </main>
-<footer class="pad"><p>Built on <a href="https://github.com/anomalyco/blood">Blood</a> by Anomaly and inspired by <a href="https://github.com/hatoo/oha">oha</a> by hatoo. boha is independent of both. MIT licence.</p><p>This site has no trackers, cookies or outside scripts.</p></footer>
+<footer class="pad"><p>Built on <a href="https://github.com/anomalyco/blood">Blood</a> by Anomaly and inspired by <a href="https://github.com/hatoo/oha">oha</a> by hatoo. The TLS 1.2 code is from <a href="https://github.com/context-dot-dev/blood-browser">blood-browser</a>. boha is independent of all three. MIT licence.</p><p>This site has no trackers, cookies or outside scripts.</p></footer>
 </body>
 </html>

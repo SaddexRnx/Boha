@@ -10,7 +10,7 @@
 
 ![Seven load testers racing to 3 million requests. boha finishes in 7.7 seconds, wrk in 11.9, ab in 16.7, bombardier in 18.2 and oha in 20.0. hey and k6 are still running after 24 seconds.](docs/race.gif)
 
-*A real recording at real speed, one run each. The tools ran one after the other on the same machine, and the
+*A real recording of version 0.1.0 at real speed, one run each. The tools ran one after the other on the same machine, and the
 server did the counting. [Watch it as a video](docs/race.mp4).*
 
 ## What is boha?
@@ -21,7 +21,8 @@ boha tests how much traffic a website can take. It sends lots of pretend visitor
 - how long they waited
 - how many got an error
 
-So you find out whether your site can handle a crowd *before* the real crowd arrives.
+So you find out whether your site can handle a crowd *before* the real crowd arrives. It works with `http://` and
+`https://` sites, over HTTP/1.1 or HTTP/2, and with both TLS 1.2 and TLS 1.3.
 
 ```sh
 ./boha-linux-x64 -n 10000 -c 50 http://localhost:3000/   # 10,000 visits, 50 at a time
@@ -49,8 +50,8 @@ Requests per second, higher is better. Every number comes from a file in [`bench
 | hey | 47,366 | 43,593 | 46,253 | 92.5 MB |
 | k6 1.4.0 | 28,957 | 24,173 | 27,744 | 95.8 MB |
 
-Medians of 5 rounds of 5 seconds, with 50 connections, over HTTP/1.1. Memory is from the first test. k6 runs test scripts, so it
-does more work for each request.
+Version 0.1.0. Medians of 5 rounds of 5 seconds, with 50 connections, over HTTP/1.1. Memory is from the first test. k6
+runs test scripts, so it does more work for each request.
 
 ### With HTTP/2
 
