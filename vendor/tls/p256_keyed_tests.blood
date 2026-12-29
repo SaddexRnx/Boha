@@ -1,0 +1,61 @@
+/// The table verifier must agree with `ecdsa_verify` on every input, good or bad.
+namespace tls
+
+priv fn keyed_byte(seed: u64, i: u64) -> u8 {
+    let x: u64 = (seed.wrapping_mul(0x9e3779b97f4a7c15) ^ i.wrapping_mul(0xbf58476d1ce4e5b9)).wrapping_mul(0x94d049bb133111eb)
+    ((x ^ (x >> 31)) & 255).to_u8()
+}
+
+priv fn keyed_scalar(seed: u64) -> [u8; 32] {
+    let d: [u8; 32] = [0; 32]
+    for i in 0u64..32 { d[i] = keyed_byte(seed, i) }
+    d[0] = d[0] & 127
+    d[31] = d[31] | 1
+    d
+}
+
+test "table multiples match the scalar multiplier" {
+    let g: Vec<P256Aff> = p256_keyed_table(P256Aff { x: P256_GX, y: P256_GY })
+    let cases: Vec<[u8; 32]> = []
+    for seed in 1u64..60 { cases.push(keyed_scalar(seed)) }
+    for small in [1u8, 2, 31, 32, 33, 63, 64, 65, 255] { let d: [u8; 32] = [0; 32]; d[31] = small; cases.push(d) }
+    // n - 1, where every window carries or is full.
+    cases.push([0xff,0xff,0xff,0xff,0,0,0,0,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xbc,0xe6,0xfa,0xad,0xa7,0x17,0x9e,0x84,0xf3,0xb9,0xca,0xc2,0xfc,0x63,0x25,0x50])
+    for d in cases {
+        let want: [u8; 65] = [0; 65]
+        p256_public_into(d, mut want)
+        let k6: [u64; 6] = ec_int_from_be(d)
+        let acc = p256_pt_inf()
+        p256_keyed_add(g, [k6[0], k6[1], k6[2], k6[3]], mut acc)
+        let read: Option<EcPoint> = ec_point_read(ec_curve(Curve.P256), want)
+        assert read is .Some
+        let .Some(q) = move read else { return }
+        let zz = p256_fe_sq(acc.z)
+        assert p256_fe_eq4(acc.x, p256_fe_mul([q.x[0], q.x[1], q.x[2], q.x[3]], zz))
+        assert p256_fe_eq4(acc.y, p256_fe_mul([q.y[0], q.y[1], q.y[2], q.y[3]], p256_fe_mul(zz, acc.z)))
+        ec_wipe_point(move q)
+    }
+}
+
+test "the table verifier agrees with ecdsa_verify on good and broken signatures" {
+    let t = P256Keyed {}
+    for key in 1u64..4 {
+        let d: [u8; 32] = keyed_scalar(key * 1000)
+        let point: [u8; 65] = [0; 65]
+        p256_public_into(d, mut point)
+        for round in 0u64..200 {
+            let digest: [u8; 32] = [0; 32]
+            for i in 0u64..32 { digest[i] = keyed_byte(key * 7 + round, i) }
+            let sig: Vec<u8> = ecdsa_p256_sign(d, digest)
+            assert p256_keyed_check(mut t, point, digest, sig.view_of())
+            // One flipped bit somewhere in the signature or the digest.
+            let bad: Vec<u8> = sig.clone()
+            let at: u64 = keyed_byte(round, 99).to_u64() % bad.len()
+            bad[at] = bad[at] ^ (1u8 << (round % 8).to_u8())
+            assert p256_keyed_check(mut t, point, digest, bad.view_of()) == ((try ecdsa_verify(Curve.P256, point, digest, bad.view_of())) is .Ok)
+            digest[round % 32] = digest[round % 32] ^ 1
+            assert !p256_keyed_check(mut t, point, digest, sig.view_of())
+        }
+        assert !t.q.is_empty()
+    }
+}

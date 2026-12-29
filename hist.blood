@@ -1,0 +1,84 @@
+/// Fixed-size latency histogram: exact below 128 ns, then 128 buckets per power of two, so
+/// every reported time is within 0.8% of the true one. The size never depends on request count.
+namespace boha
+
+priv const SUB_BITS: u64 = 7
+priv const SUB: u64 = 128
+priv const BUCKETS: u64 = 7424
+
+pub struct Hist {
+    priv buckets: Vec<u64>
+    pub count: u64 = 0
+    pub sum: u64 = 0
+    pub min: u64 = 18446744073709551615
+    pub max: u64 = 0
+}
+
+pub fn hist_new() -> Hist { Hist { buckets: Vec.filled<u64>(BUCKETS, 0) } }
+
+@inline
+priv fn bucket_of(v: u64) -> u64 {
+    if v < SUB { return v }
+    let shift: u64 = 63 - std.u64.leading_zeros(v) - SUB_BITS
+    (shift + 1) * SUB + ((v >> shift) - SUB)
+}
+
+/// The middle of bucket `b`.
+priv fn value_of(b: u64) -> u64 {
+    if b < SUB { return b }
+    let shift: u64 = b / SUB - 1
+    let low: u64 = (b % SUB + SUB) << shift
+    low + ((1u64 << shift) >> 1)
+}
+
+@inline
+pub fn hist_add(mut h: Hist, v: u64) {
+    h.buckets[bucket_of(v)] += 1
+    h.count += 1
+    h.sum += v
+    if v < h.min { h.min = v }
+    if v > h.max { h.max = v }
+}
+
+pub fn hist_merge(mut into: Hist, from: Hist) {
+    for i in 0..BUCKETS { into.buckets[i] += from.buckets[i] }
+    into.count += from.count
+    into.sum += from.sum
+    if from.min < into.min { into.min = from.min }
+    if from.max > into.max { into.max = from.max }
+}
+
+/// The value at `per_100k` / 100000 of the way through, indexed the way oha does it.
+pub fn hist_at(h: Hist, per_100k: u64) -> u64 {
+    if h.count == 0 { return 0 }
+    let rank: u64 = std.num.min<u64>(h.count * per_100k / 100000, h.count - 1)
+    let seen: u64 = 0
+    for i in 0..BUCKETS {
+        seen += h.buckets[i]
+        if seen > rank { return std.num.clamp<u64>(value_of(i), h.min, h.max) }
+    }
+    h.max
+}
+
+test "every value lands within 0.8 percent of its bucket" {
+    let v: u64 = 1
+    while v < 4000000000000000000 {
+        let got: u64 = value_of(bucket_of(v))
+        let off: u64 = if got > v { got - v } else { v - got }
+        assert off * 128 <= v
+        v = v + v / 3 + 1
+    }
+    assert bucket_of(18446744073709551615) == BUCKETS - 1
+}
+
+test "percentiles of 1 to 100000" {
+    let a = hist_new()
+    let b = hist_new()
+    for i in 1u64..=100000 { if i % 2 == 0 { hist_add(mut a, i) } else { hist_add(mut b, i) } }
+    hist_merge(mut a, b)
+    assert a.count == 100000 && a.min == 1 && a.max == 100000
+    let p50: u64 = hist_at(a, 50000)
+    let p99: u64 = hist_at(a, 99000)
+    assert p50 > 49500 && p50 < 50500
+    assert p99 > 98100 && p99 < 99900
+}

@@ -1,0 +1,90 @@
+/// The TLS side of a connection, between the socket's bytes and the HTTP inside them.
+namespace boha
+
+pub linear enum Link {
+    Plain
+    Shaking { hs: tls.TlsHandshake }
+    Open { session: tls.Session }
+}
+
+/// Ends whatever `link` holds, wiping its keys.
+pub fn link_end(move link: Link) {
+    match move link {
+        .Plain => ()
+        .Shaking { hs } => { let _ = hs.abort() }
+        .Open { session } => session.abort()
+    }
+}
+
+/// Moves the handshake on with what is in `wire`. Send `out` afterwards even on failure: it can
+/// hold the alert that tells the server why.
+pub fn link_shake(mut link: Link, mut wire: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { tls.Error } {
+    match std.mem.replace<Link>(mut link, .Plain) {
+        .Plain => ()
+        .Open { session } => link_end(std.mem.replace<Link>(mut link, .Open { session }))
+        .Shaking { hs } => {
+            let next: Link = match (move hs).step(mut wire, mut out)? {
+                .NeedMore { hs: waiting } => .Shaking { hs: waiting }
+                .Established { session, .. } => .Open { session }
+            }
+            link_end(std.mem.replace<Link>(mut link, move next))
+        }
+    }
+}
+
+/// Puts `next` in `link`, which holds nothing.
+@inline
+priv fn link_put(mut link: Link, move next: Link) { link_end(std.mem.replace<Link>(mut link, move next)) }
+
+/// Encrypts `plain` onto the end of `out`. Does nothing without an open session.
+pub fn link_seal(mut link: Link, plain: [u8], mut out: std.bytes.Bytes) fails { tls.Error } {
+    match std.mem.replace<Link>(mut link, .Plain) {
+        .Open { session } => {
+            let s: tls.Session = move session
+            out.reserve(tls.sealed_len(plain.len()))
+            let done: Result<(), tls.Error> = s.seal(plain, mut out)
+            link_put(mut link, .Open { session: move s })
+            done?
+        }
+        other => link_put(mut link, move other)
+    }
+}
+
+/// Decrypts one record from `wire` onto the end of `plain`.
+pub fn link_open(mut link: Link, mut wire: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> tls.Opened fails { tls.Error } {
+    match std.mem.replace<Link>(mut link, .Plain) {
+        .Open { session } => {
+            let s: tls.Session = move session
+            let got: Result<tls.Opened, tls.Error> = try s.open(mut wire, mut plain, mut out)
+            link_put(mut link, .Open { session: move s })
+            got?
+        }
+        other => {
+            link_put(mut link, move other)
+            .NeedMore
+        }
+    }
+}
+
+/// What went wrong, in words.
+pub fn tls_text(err: tls.Error) -> str {
+    match err {
+        .Cert { fault, .. } => match fault {
+            .UnknownIssuer => "certificate is not from a trusted issuer (use --cacert for your own)"
+            .Expired => "certificate has expired"
+            .NameMismatch => "certificate is for a different name"
+            .NotYetValid => "certificate is not valid yet"
+            _ => "certificate refused: $fault"
+        }
+        .Alert { code, .. } => match code {
+            70 => "server does not support TLS 1.3"
+            _ => "server refused the TLS connection (alert $code)"
+        }
+        .Protocol { rule, .. } => match rule {
+            .VersionDowngrade => "server does not support TLS 1.3"
+            _ => "TLS failed: $rule"
+        }
+        .Truncated { .. } => "server closed during the TLS handshake"
+        .Io { .. } => "TLS failed while reading"
+    }
+}

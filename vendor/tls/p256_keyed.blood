@@ -1,0 +1,118 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// ECDSA P-256 verification for a key that signs again and again, as a server's does for a client
+/// that keeps dialling it. Tables of the multiples of `G` and of the key replace every doubling.
+/// Everything here is public, so its time may vary. Tests: p256_keyed_tests.blood.
+namespace tls
+
+/// Signed 6-bit windows: 43 of them cover 256 bits and the last carry.
+priv const P256_KEYED_WINDOWS: u64 = 43
+/// Multiples 1..=32 in each window.
+priv const P256_KEYED_ROW: u64 = 32
+/// How often a key must be seen before its tables, about ten verifications of work, are built.
+priv const P256_KEYED_AFTER: u64 = 64
+
+priv struct P256Keyed {
+    /// The uncompressed point, as the certificate has it.
+    priv point: Vec<u8> = []
+    priv uses: u64 = 0
+    /// `row[i][j] = (j + 1) * 64^i * P`, for `G` and for the key. Empty until built.
+    priv g: Vec<P256Aff> = []
+    priv q: Vec<P256Aff> = []
+}
+
+/// Every `(j + 1) * 64^i * base`, made affine with one shared inversion.
+priv fn p256_keyed_table(base: P256Aff) -> Vec<P256Aff> {
+    let count: u64 = P256_KEYED_WINDOWS * P256_KEYED_ROW
+    let pts: Vec<P256Pt> = Vec.with_capacity(count)
+    let first = P256Pt { x: base.x, y: base.y, z: P256_ONE }
+    let cur = p256_pt_inf()
+    let tmp = p256_pt_inf()
+    for _ in 0..P256_KEYED_WINDOWS {
+        p256_pt_copy_into(first, mut cur)
+        for j in 0..P256_KEYED_ROW {
+            if j > 0 { p256_pt_add_vt(cur, first, mut tmp); p256_pt_copy_into(tmp, mut cur) }
+            pts.push(P256Pt { x: cur.x, y: cur.y, z: cur.z })
+        }
+        // 2 * 32 = 64: the next window's unit.
+        p256_pt_dbl(cur, mut tmp); p256_pt_copy_into(tmp, mut first)
+    }
+    // The order of the group is a prime above 32 * 64^42, so no multiple here is infinity.
+    let before: Vec<[u64; 4]> = Vec.with_capacity(count)
+    let prod: [u64; 4] = P256_ONE
+    for i in 0..count { before.push(prod); prod = p256_fe_mul(prod, pts[i].z) }
+    let inv: [u64; 4] = p256_fe_inv(prod)
+    let out: Vec<P256Aff> = Vec.filled<P256Aff>(count, p256_aff_zero())
+    for back in 0..count {
+        let i: u64 = count - 1 - back
+        let zi: [u64; 4] = p256_fe_mul(inv, before[i])
+        inv = p256_fe_mul(inv, pts[i].z)
+        let zi2: [u64; 4] = p256_fe_sq(zi)
+        out[i] = P256Aff { x: p256_fe_mul(pts[i].x, zi2), y: p256_fe_mul(pts[i].y, p256_fe_mul(zi2, zi)) }
+    }
+    out
+}
+
+/// `acc + k * P`, with `table` the table of `P`.
+priv fn p256_keyed_add(table: Vec<P256Aff>, k: [u64; 4], mut acc: P256Pt) {
+    let tmp = p256_pt_inf()
+    let carry: u64 = 0
+    for i in 0..P256_KEYED_WINDOWS {
+        let bit: u64 = i * 6
+        let limb: u64 = bit / 64
+        let shift: u64 = bit % 64
+        let w: u64 = k[limb] >> shift
+        if shift > 58 && limb < 3 { w = w | (k[limb + 1] << (64 - shift)) }
+        w = (w & 63) + carry
+        carry = 0
+        let minus: bool = w > 32
+        if minus { w = 64 - w; carry = 1 }
+        if w == 0 { continue }
+        let p: P256Aff = table[i * P256_KEYED_ROW + w - 1]
+        let term: P256Aff = if minus { P256Aff { x: p.x, y: p256_fe_neg(p.y) } } else { p }
+        p256_pt_madd_vt(acc, term, mut tmp); p256_pt_copy_into(tmp, mut acc)
+    }
+}
+
+/// `ecdsa_verify(Curve.P256, ..)` for the key of `t`, whose tables are built.
+priv fn p256_keyed_verify(t: P256Keyed, digest: [u8], sig: [u8]) -> bool {
+    if sig.len > 72 { return false }
+    let rs: EcSig = try { ec_sig_read(sig)? } catch { BadDer { .. } => return false }
+    let rb: [u8] = span_bytes(sig, rs.r)
+    let sb: [u8] = span_bytes(sig, rs.s)
+    if rb.len > 32 || sb.len > 32 { return false }
+    let c: EcCurve = ec_curve(Curve.P256)
+    let r6: [u64; 6] = ec_int_from_be(rb)
+    let s6: [u64; 6] = ec_int_from_be(sb)
+    if ec_scalar_in_range(c.n, r6) == 0 || ec_scalar_in_range(c.n, s6) == 0 { return false }
+    let e6: [u64; 6] = ec_mod_trim(c.n, ec_int_from_be(digest[0..if digest.len < 32 { digest.len } else { 32 }]), 0)
+    let r: [u64; 4] = [r6[0], r6[1], r6[2], r6[3]]
+    let w: [u64; 4] = p256_n_inv_vt([s6[0], s6[1], s6[2], s6[3]])
+    let acc = p256_pt_inf()
+    p256_keyed_add(t.g, p256_n_mul([e6[0], e6[1], e6[2], e6[3]], w), mut acc)
+    p256_keyed_add(t.q, p256_n_mul(r, w), mut acc)
+    if (acc.z[0] | acc.z[1] | acc.z[2] | acc.z[3]) == 0u64 { return false }
+    p256_x_is_r(acc, r)
+}
+
+/// Verifies under `point`, building its tables once it has come up `P256_KEYED_AFTER` times.
+priv fn p256_keyed_check(mut t: P256Keyed, point: [u8], digest: [u8], sig: [u8]) -> bool {
+    if !std.bytes.eq(t.point.view_of(), point) {
+        t.point = point.to_vec()
+        t.uses = 0
+        t.q = []
+    }
+    t.uses = t.uses.wrapping_add(1)
+    if t.q.is_empty() && t.uses >= P256_KEYED_AFTER {
+        // Reads the point the way every other verification does: on the curve or not at all.
+        if ec_point_read(ec_curve(Curve.P256), point) is .Some(q) {
+            let base = P256Aff { x: [q.x[0], q.x[1], q.x[2], q.x[3]], y: [q.y[0], q.y[1], q.y[2], q.y[3]] }
+            ec_wipe_point(move q)
+            if t.g.is_empty() { t.g = p256_keyed_table(P256Aff { x: P256_GX, y: P256_GY }) }
+            t.q = p256_keyed_table(base)
+        }
+    }
+    if !t.q.is_empty() { return p256_keyed_verify(t, digest, sig) }
+    (try ecdsa_verify(Curve.P256, point, digest, sig)) is .Ok
+}

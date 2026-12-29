@@ -1,0 +1,341 @@
+diff --git a/pkg/tls/handshake.blood b/pkg/tls/handshake.blood
+index 5961815..0bb5dd2 100644
+--- a/pkg/tls/handshake.blood
++++ b/pkg/tls/handshake.blood
+@@ -794,12 +794,17 @@ priv fn hs_established(move state: TrafficState) -> Session { Session { guard: S
+ priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
+     let ClientConfig { server_name, roots, alpn, sig_schemes } = cfg
+     ClientHandshakeConfig {
+-        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes,
++        seen: hs_seen_new(), server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes,
+     }
+ }
+ 
++priv fn hs_seen_new() -> std.sync.Shared<std.sync.Mutex<Seen>> {
++    std.sync.Shared.new_mutex<Seen>(Seen {})
++}
++
+ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
+     ClientHandshakeConfig {
++        seen: cfg.seen.share(),
+         server_name: cfg.server_name.clone(),
+         roots: std.sync.Shared.share<TrustStore>(cfg.roots),
+         alpn: cfg.alpn.clone(),
+@@ -808,7 +813,8 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
+ }
+ 
+ priv fn hs_release_config(move cfg: ClientHandshakeConfig) {
+-    let ClientHandshakeConfig { roots, .. } = cfg
++    let ClientHandshakeConfig { roots, seen, .. } = cfg
++    std.sync.Shared.release_mutex<Seen>(move seen)
+     std.sync.Shared.release<TrustStore>(move roots)
+ }
+ 
+@@ -826,7 +832,7 @@ pub fn Client.from_shared(
+     move alpn: Vec<str>,
+     move sig_schemes: Vec<SigScheme>,
+ ) -> Client {
+-    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes } }
++    Client { cfg: ClientHandshakeConfig { seen: hs_seen_new(), server_name, roots, alpn, sig_schemes } }
+ }
+ 
+ /// Takes ownership of a reusable client configuration without cloning its trust store.
+diff --git a/pkg/tls/handshake/wire.blood b/pkg/tls/handshake/wire.blood
+index 2db128e..6559c2e 100644
+--- a/pkg/tls/handshake/wire.blood
++++ b/pkg/tls/handshake/wire.blood
+@@ -509,6 +509,9 @@ priv fn hs_copy_leaf_key(leaf_der: [u8], key: PublicKey) -> (Vec<u8>, PublicKey)
+     }
+ }
+ 
++/// How long a verified path is remembered: one hour.
++priv const HS_SEEN_NS: i64 = 3600000000000
++
+ /// Parses and validates Certificate (§4.4.2) and updates `fl.transcript`, returning the leaf span
+ /// inside `msg` plus its verified key and metadata so a coalesced CertificateVerify can verify
+ /// straight out of `inbox` without copying the public key.
+@@ -531,14 +534,34 @@ priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, Pub
+     }
+     if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
+     let leaf_span: std.bytes.Span = certs[0]
++    // A path verified for these exact bytes moments ago, under the same trust store, still
++    // stands. The leaf's own rules, name and dates are judged again all the same, and the server
++    // still has to prove it holds the leaf's key in CertificateVerify.
++    let h = std.crypto.Sha256.new()
++    h.update(msg)
++    let digest: [u8; 32] = h.finish()
++    let known: Option<SeenChain> = std.sync.Shared.with_mutex<Seen, Option<SeenChain>>(fl.cfg.seen, |mut seen| seen.chain)
++    let again: Option<u8> = match known {
++        .Some(k) => if std.bytes.eq(k.digest, digest) && fl.now.ns >= k.at.ns && fl.now.ns - k.at.ns < HS_SEEN_NS { .Some(k.chain_len) } else { .None }
++        .None => .None
++    }
+     let verified_res: Result<Verified, CertRejected> = std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(fl.cfg.roots, |roots: TrustStore| -> Result<Verified, CertRejected> {
+-        try { Result<Verified, CertRejected>.Ok { value: verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)? } }
++        try { Result<Verified, CertRejected>.Ok {
++            value: match again {
++                .Some(chain_len) => Verified { leaf: verify_leaf_alone(roots, msg, certs, fl.cfg.server_name, fl.now)?, chain_len }
++                .None => verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)?
++            }
++        } }
+         catch { err => Result<Verified, CertRejected>.Err { error: err } }
+     })
+     let verified: Verified = match verified_res {
+         .Ok(value) => value
+         .Err(error) => fail error
+     }
++    if again is .None {
++        let now = SeenChain { digest, at: fl.now, chain_len: verified.chain_len }
++        std.sync.Shared.with_mutex<Seen, ()>(fl.cfg.seen, |mut seen| { seen.chain = .Some(now) })
++    }
+     if !x509_key_in_bounds(verified.leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
+     fl.transcript.update(msg)
+     (leaf_span, verified.leaf.key, verified.leaf.not_after, verified.chain_len)
+@@ -573,9 +596,17 @@ priv fn hs_verify_cert_key(mut fl: Flight, key: PublicKey, key_src: [u8], msg: [
+     defer zeroize_bytes(mut digest_buf)
+     fl.transcript.finish_into(mut digest_buf[0..dlen])
+     let slen: u64 = certificate_verify_input_into(VerifySide.Server, digest_buf[0..dlen], mut signed_buf)
+-    try {
+-        verify_signature(scheme.alg(), key, key_src, signed_buf[0..slen], msg[sig.at..sig.end])?
+-    } catch { BadSignature { .. } => fail RuleBroken { rule: Rule.BadCertificateVerify } }
++    if scheme is .EcdsaP256Sha256 && key is .P256 { point } && x509_key_in_bounds(key, key_src.len) {
++        // The same check with tables, once this client has met the key often enough.
++        let hashed: [u8; 32] = [0; 32]
++        hash_into(HashAlg.Sha256, signed_buf[0..slen], mut hashed)
++        let ok: bool = std.sync.Shared.with_mutex<Seen, bool>(fl.cfg.seen, |mut seen| p256_keyed_check(mut seen.key, span_bytes(key_src, point), hashed, msg[sig.at..sig.end]))
++        if !ok { fail RuleBroken { rule: Rule.BadCertificateVerify } }
++    } else {
++        try {
++            verify_signature(scheme.alg(), key, key_src, signed_buf[0..slen], msg[sig.at..sig.end])?
++        } catch { BadSignature { .. } => fail RuleBroken { rule: Rule.BadCertificateVerify } }
++    }
+     fl.transcript.update(msg)
+     scheme
+ }
+diff --git a/pkg/tls/p256.blood b/pkg/tls/p256.blood
+index 80d126c..a90e6b5 100644
+--- a/pkg/tls/p256.blood
++++ b/pkg/tls/p256.blood
+@@ -844,7 +844,11 @@ priv fn ec_p256_verify(e6: [u64; 6], r6: [u64; 6], s6: [u64; 6], q: EcPoint) ->
+         }
+     }
+     if (acc.z[0] | acc.z[1] | acc.z[2] | acc.z[3]) == 0u64 { return false }
++    p256_x_is_r(acc, r)
++}
+ 
++/// The last step of verification: whether the affine x of `acc`, not infinity, is `r` mod n.
++priv fn p256_x_is_r(acc: P256Pt, r: [u64; 4]) -> bool {
+     // Compare `X / Z^2 == r (mod p)` via `X_raw == r * Z_raw^2 (mod p)`: `zz = Z_raw^2 * R`.
+     let zz = p256_fe_sq(acc.z)
+     let x_raw = p256_fe_mul_one(acc.x)
+diff --git a/pkg/tls/p256_keyed.blood b/pkg/tls/p256_keyed.blood
+new file mode 100644
+index 0000000..eff2cf5
+--- /dev/null
++++ b/pkg/tls/p256_keyed.blood
+@@ -0,0 +1,118 @@
++/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
++/// APIs will change.
++///
++/// ECDSA P-256 verification for a key that signs again and again, as a server's does for a client
++/// that keeps dialling it. Tables of the multiples of `G` and of the key replace every doubling.
++/// Everything here is public, so its time may vary. Tests: p256_keyed_tests.blood.
++namespace tls
++
++/// Signed 6-bit windows: 43 of them cover 256 bits and the last carry.
++priv const P256_KEYED_WINDOWS: u64 = 43
++/// Multiples 1..=32 in each window.
++priv const P256_KEYED_ROW: u64 = 32
++/// How often a key must be seen before its tables, about ten verifications of work, are built.
++priv const P256_KEYED_AFTER: u64 = 64
++
++priv struct P256Keyed {
++    /// The uncompressed point, as the certificate has it.
++    priv point: Vec<u8> = []
++    priv uses: u64 = 0
++    /// `row[i][j] = (j + 1) * 64^i * P`, for `G` and for the key. Empty until built.
++    priv g: Vec<P256Aff> = []
++    priv q: Vec<P256Aff> = []
++}
++
++/// Every `(j + 1) * 64^i * base`, made affine with one shared inversion.
++priv fn p256_keyed_table(base: P256Aff) -> Vec<P256Aff> {
++    let count: u64 = P256_KEYED_WINDOWS * P256_KEYED_ROW
++    let pts: Vec<P256Pt> = Vec.with_capacity(count)
++    let first = P256Pt { x: base.x, y: base.y, z: P256_ONE }
++    let cur = p256_pt_inf()
++    let tmp = p256_pt_inf()
++    for _ in 0..P256_KEYED_WINDOWS {
++        p256_pt_copy_into(first, mut cur)
++        for j in 0..P256_KEYED_ROW {
++            if j > 0 { p256_pt_add_vt(cur, first, mut tmp); p256_pt_copy_into(tmp, mut cur) }
++            pts.push(P256Pt { x: cur.x, y: cur.y, z: cur.z })
++        }
++        // 2 * 32 = 64: the next window's unit.
++        p256_pt_dbl(cur, mut tmp); p256_pt_copy_into(tmp, mut first)
++    }
++    // The order of the group is a prime above 32 * 64^42, so no multiple here is infinity.
++    let before: Vec<[u64; 4]> = Vec.with_capacity(count)
++    let prod: [u64; 4] = P256_ONE
++    for i in 0..count { before.push(prod); prod = p256_fe_mul(prod, pts[i].z) }
++    let inv: [u64; 4] = p256_fe_inv(prod)
++    let out: Vec<P256Aff> = Vec.filled<P256Aff>(count, p256_aff_zero())
++    for back in 0..count {
++        let i: u64 = count - 1 - back
++        let zi: [u64; 4] = p256_fe_mul(inv, before[i])
++        inv = p256_fe_mul(inv, pts[i].z)
++        let zi2: [u64; 4] = p256_fe_sq(zi)
++        out[i] = P256Aff { x: p256_fe_mul(pts[i].x, zi2), y: p256_fe_mul(pts[i].y, p256_fe_mul(zi2, zi)) }
++    }
++    out
++}
++
++/// `acc + k * P`, with `table` the table of `P`.
++priv fn p256_keyed_add(table: Vec<P256Aff>, k: [u64; 4], mut acc: P256Pt) {
++    let tmp = p256_pt_inf()
++    let carry: u64 = 0
++    for i in 0..P256_KEYED_WINDOWS {
++        let bit: u64 = i * 6
++        let limb: u64 = bit / 64
++        let shift: u64 = bit % 64
++        let w: u64 = k[limb] >> shift
++        if shift > 58 && limb < 3 { w = w | (k[limb + 1] << (64 - shift)) }
++        w = (w & 63) + carry
++        carry = 0
++        let minus: bool = w > 32
++        if minus { w = 64 - w; carry = 1 }
++        if w == 0 { continue }
++        let p: P256Aff = table[i * P256_KEYED_ROW + w - 1]
++        let term: P256Aff = if minus { P256Aff { x: p.x, y: p256_fe_neg(p.y) } } else { p }
++        p256_pt_madd_vt(acc, term, mut tmp); p256_pt_copy_into(tmp, mut acc)
++    }
++}
++
++/// `ecdsa_verify(Curve.P256, ..)` for the key of `t`, whose tables are built.
++priv fn p256_keyed_verify(t: P256Keyed, digest: [u8], sig: [u8]) -> bool {
++    if sig.len > 72 { return false }
++    let rs: EcSig = try { ec_sig_read(sig)? } catch { BadDer { .. } => return false }
++    let rb: [u8] = span_bytes(sig, rs.r)
++    let sb: [u8] = span_bytes(sig, rs.s)
++    if rb.len > 32 || sb.len > 32 { return false }
++    let c: EcCurve = ec_curve(Curve.P256)
++    let r6: [u64; 6] = ec_int_from_be(rb)
++    let s6: [u64; 6] = ec_int_from_be(sb)
++    if ec_scalar_in_range(c.n, r6) == 0 || ec_scalar_in_range(c.n, s6) == 0 { return false }
++    let e6: [u64; 6] = ec_mod_trim(c.n, ec_int_from_be(digest[0..if digest.len < 32 { digest.len } else { 32 }]), 0)
++    let r: [u64; 4] = [r6[0], r6[1], r6[2], r6[3]]
++    let w: [u64; 4] = p256_n_inv_vt([s6[0], s6[1], s6[2], s6[3]])
++    let acc = p256_pt_inf()
++    p256_keyed_add(t.g, p256_n_mul([e6[0], e6[1], e6[2], e6[3]], w), mut acc)
++    p256_keyed_add(t.q, p256_n_mul(r, w), mut acc)
++    if (acc.z[0] | acc.z[1] | acc.z[2] | acc.z[3]) == 0u64 { return false }
++    p256_x_is_r(acc, r)
++}
++
++/// Verifies under `point`, building its tables once it has come up `P256_KEYED_AFTER` times.
++priv fn p256_keyed_check(mut t: P256Keyed, point: [u8], digest: [u8], sig: [u8]) -> bool {
++    if !std.bytes.eq(t.point.view_of(), point) {
++        t.point = point.to_vec()
++        t.uses = 0
++        t.q = []
++    }
++    t.uses = t.uses.wrapping_add(1)
++    if t.q.is_empty() && t.uses >= P256_KEYED_AFTER {
++        // Reads the point the way every other verification does: on the curve or not at all.
++        if ec_point_read(ec_curve(Curve.P256), point) is .Some(q) {
++            let base = P256Aff { x: [q.x[0], q.x[1], q.x[2], q.x[3]], y: [q.y[0], q.y[1], q.y[2], q.y[3]] }
++            ec_wipe_point(move q)
++            if t.g.is_empty() { t.g = p256_keyed_table(P256Aff { x: P256_GX, y: P256_GY }) }
++            t.q = p256_keyed_table(base)
++        }
++    }
++    if !t.q.is_empty() { return p256_keyed_verify(t, digest, sig) }
++    (try ecdsa_verify(Curve.P256, point, digest, sig)) is .Ok
++}
+diff --git a/pkg/tls/types.blood b/pkg/tls/types.blood
+index 4ba7155..e0984de 100644
+--- a/pkg/tls/types.blood
++++ b/pkg/tls/types.blood
+@@ -956,12 +956,31 @@ pub struct ClientConfig {
+ /// The per-handshake client configuration. Roots are shared; the other fields are cloned when a
+ /// reusable `Client` starts a handshake.
+ priv struct ClientHandshakeConfig {
++    /// The last certificate path this client verified and the key it led to. Its handshakes all
++    /// share one name and one trust store, so the same bytes need not be searched for a path again
++    /// so soon.
++    priv seen: std.sync.Shared<std.sync.Mutex<Seen>>
+     priv server_name: ServerName
+     priv roots: std.sync.Shared<TrustStore>
+     priv alpn: Vec<str>
+     priv sig_schemes: Vec<SigScheme>
+ }
+ 
++/// What a reusable client remembers between handshakes, all of it public.
++priv struct Seen {
++    priv chain: Option<SeenChain> = .None
++    priv key: P256Keyed = P256Keyed {}
++}
++
++/// A Certificate message whose path verified: the SHA-256 of all its bytes, when, and the length
++/// of the path.
++@derive(Copy)
++priv struct SeenChain {
++    priv digest: [u8; 32]
++    priv at: std.time.Timestamp
++    priv chain_len: u8
++}
++
+ /// A reusable client configuration. Each handshake shares its trust store instead of copying
+ /// every anchor. Close the client when no more handshakes are needed; in-flight handshakes keep
+ /// the roots alive until they finish or abort.
+diff --git a/pkg/tls/unaudited.blood b/pkg/tls/unaudited.blood
+index 5d41ab8..1c49798 100644
+--- a/pkg/tls/unaudited.blood
++++ b/pkg/tls/unaudited.blood
+@@ -365,6 +365,7 @@ priv fn unaudited_open_client(
+     now: std.time.Timestamp,
+ ) -> Conn fails { Error } {
+     let config = ClientHandshakeConfig {
++        seen: hs_seen_new(),
+         server_name: server_name.clone(),
+         roots: std.sync.Shared.share<TrustStore>(roots),
+         alpn: std.slice.to_vec(alpn),
+diff --git a/pkg/tls/x509/verify.blood b/pkg/tls/x509/verify.blood
+index caa9496..affdb47 100644
+--- a/pkg/tls/x509/verify.blood
++++ b/pkg/tls/x509/verify.blood
+@@ -433,6 +433,21 @@ priv const X509_SIGNATURE_BUDGET: u64 = 32
+ /// last candidate tried there broke. More than `X509_SIGNATURE_BUDGET` signature checks in one
+ /// call is `SignatureBudget`, at the depth being searched.
+ pub fn verify_server_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Span>, name: ServerName, now: std.time.Timestamp) -> Verified fails { CertRejected } {
++    let leaf: Cert = verify_leaf_alone(roots, src, certs, name, now)?
++    let when: i64 = x509_seconds(now)
++    let sent: Vec<X509Sent> = Vec.with_capacity<X509Sent>(certs.len() - 1)
++    for i in 1..certs.len() { sent.push(x509_sent(src, certs[i])) }
++    let path: Vec<X509Link> = [X509Link { at: certs[0], cert: leaf }]
++    let search: X509Search = X509Search { signatures: 0, comparisons: 0, reach: 0, worst: CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
++    if !x509_climb(roots, src, sent, when, mut path, mut search)? { fail search.worst }
++    Verified { leaf, chain_len: path.len().to_u8() }
++}
++
++/// Every check `verify_server_chain` makes on the leaf itself: that it is well formed, not
++/// distrusted, fit for a server, in date and issued for `name`. It says nothing about who issued
++/// it, so on its own it proves nothing: only a caller that already verified a path for these very
++/// bytes may stop here.
++priv fn verify_leaf_alone(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Span>, name: ServerName, now: std.time.Timestamp) -> Cert fails { CertRejected } {
+     if certs.is_empty() { fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+     if certs[0].off.to_u64() + certs[0].len.to_u64() > src.len {
+         fail CertRejected { fault: CertError.BadEncoding, depth: 0 }
+@@ -444,12 +459,7 @@ pub fn verify_server_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Sp
+     if x509_leaf_fault(leaf, when) is .Some(fault) { fail CertRejected { fault, depth: 0 } }
+     let covered: bool = try { x509_covers(leaf, leaf_der, name)? } catch { BadDer { .. } => fail CertRejected { fault: CertError.BadEncoding, depth: 0 } }
+     if !covered { fail CertRejected { fault: CertError.NameMismatch, depth: 0 } }
+-    let sent: Vec<X509Sent> = Vec.with_capacity<X509Sent>(certs.len() - 1)
+-    for i in 1..certs.len() { sent.push(x509_sent(src, certs[i])) }
+-    let path: Vec<X509Link> = [X509Link { at: certs[0], cert: leaf }]
+-    let search: X509Search = X509Search { signatures: 0, comparisons: 0, reach: 0, worst: CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
+-    if !x509_climb(roots, src, sent, when, mut path, mut search)? { fail search.worst }
+-    Verified { leaf, chain_len: path.len().to_u8() }
++    leaf
+ }
+ 
+ /// A certificate on the path being built: where it sits in the bytes the server sent, and what

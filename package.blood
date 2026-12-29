@@ -1,0 +1,7 @@
+Package {
+    name: "boha"
+    version: "0.1.0"
+    entry: "boha.main"
+    ffi: Ffi { symbols: ["sched_yield"] }
+    deps: [Dep { name: "tls", source: .Path { path: "vendor/tls" }, caps: [.Fs] }]
+}
