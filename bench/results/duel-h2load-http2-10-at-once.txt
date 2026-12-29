@@ -1,0 +1,16 @@
+  round  1: boha   254,316   h2load   277,800   h2load
+  round  2: boha   303,267   h2load   255,992   boha
+  round  3: boha   304,766   h2load   263,283   boha
+  round  4: boha   301,346   h2load   272,172   boha
+  round  5: boha   288,260   h2load   286,907   boha
+  round  6: boha   311,112   h2load   278,448   boha
+  round  7: boha   308,990   h2load   276,971   boha
+  round  8: boha   285,514   h2load   285,372   boha
+  round  9: boha   299,149   h2load   288,144   boha
+  round 10: boha   306,696   h2load   266,484   boha
+  round 11: boha   284,150   h2load   313,541   h2load
+  round 12: boha   302,688   h2load   274,715   boha
+  round 13: boha   256,566   h2load   267,903   h2load
+  round 14: boha   300,239   h2load   279,399   boha
+  round 15: boha   268,924   h2load   271,464   h2load
+https://127.0.0.1:9444/, 50 connections, HTTP/2 with 10 at once: boha 300,239, h2load 276,971 (+8%). boha won 11 of 15, luck 0.12

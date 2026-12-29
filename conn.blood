@@ -2,6 +2,8 @@
 namespace boha
 
 priv const READ_CHUNK: u64 = 16384
+/// How much may wait to be sent on one HTTP/2 connection before the server counts as broken.
+priv const OUT_MAX: u64 = 268435456
 
 /// How to speak TLS to the server.
 pub struct Secure {
@@ -22,15 +24,22 @@ priv struct Conn {
     priv wire: std.bytes.Bytes = std.bytes.Bytes.new()
     priv out: std.bytes.Bytes = std.bytes.Bytes.new()
     priv reply: Reply = Reply {}
+    /// With HTTP/2, the requests under way, and whether they can be sent.
+    priv h2: H2 = H2 {}
+    priv h2_open: bool = false
+    /// Whether some of them have yet to be sent.
+    priv unsent: bool = false
     /// When the clock for this request started.
     priv started: u64 = 0
     /// When this request really began, whatever `started` says.
     priv began: u64 = 0
     priv expires: u64 = NEVER
-    /// How much of what is going out, the request or `out`, has gone.
+    /// How much of what is going out has gone: of the shared request without TLS or HTTP/2, else of `out`.
     priv sent: u64 = 0
-    /// Whether a request is under way.
+    /// Whether any request is under way.
     priv busy: bool = false
+    /// Whether the owning thread has this connection down as having room for a request.
+    priv listed: bool = false
     priv connecting: bool = false
     /// Whether this socket is finished and must be replaced before the next request.
     priv stale: bool = true
@@ -43,6 +52,15 @@ priv struct Desk {
     priv request: std.bytes.Bytes
     /// Set for https.
     priv client: Option<tls.Client>
+    /// The same request for HTTP/2, and how many may be under way on one connection. 0 for HTTP/1.1.
+    priv h2: H2Request
+    priv parallel: u64
+    /// Frames about to be sent, not encrypted yet.
+    priv frames: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The slots of connections with requests to send at the end of this round.
+    priv unsent: Vec<u64> = []
+    /// Requests that a server gave back unread, to be sent again.
+    priv again: Vec<Stream> = []
     priv tally: Tally = tally_new()
     /// Warm receive buffers. A connection borrows them while it reads and keeps them only if a
     /// reply is left half read, so the same few kilobytes serve every connection.
@@ -66,11 +84,22 @@ priv fn stop_listening(conn: Conn, mut desk: Desk) needs { std.sys.Poll } {
     std.sys.Poll.deregister_fd(mut desk.poller, conn.fd.borrow()) ?? ()
 }
 
-/// Ends the request without a reply. The socket can't be trusted for another one.
-priv fn give_up(mut conn: Conn) {
+/// Ends the connection, which can't be trusted for another request, and answers how many requests
+/// were lost with it.
+priv fn give_up(mut conn: Conn) -> u64 {
+    let lost: u64 = if conn.h2_open || !conn.h2.streams.is_empty() { conn.h2.streams.len() } else if conn.busy { 1 } else { 0 }
+    conn.h2.streams.clear()
     conn.busy = false
     conn.connecting = false
+    conn.h2_open = false
     conn.stale = true
+    lost
+}
+
+/// Whether `conn` can take another request now.
+priv fn has_room(conn: Conn, parallel: u64) -> bool {
+    if !conn.busy { return true }
+    parallel > 0 && !conn.h2.draining && conn.h2.streams.len() < std.num.min<u64>(parallel, conn.h2.most)
 }
 
 // Sending
@@ -98,9 +127,13 @@ priv fn send_bytes(fd: std.os.Fd, bytes: std.bytes.Bytes, mut sent: u64) -> Sent
     .All
 }
 
-/// Sends what is waiting to go: the shared request, or this connection's encrypted bytes.
-priv fn send_waiting(mut conn: Conn, request: std.bytes.Bytes) -> Sent needs { std.sys.Net } {
-    if conn.link is .Plain { return send_bytes(conn.fd, request, mut conn.sent) }
+/// Whether the shared request goes out as it is, without TLS or HTTP/2.
+@inline
+priv fn is_bare(conn: Conn, desk: Desk) -> bool { conn.link is .Plain && desk.parallel == 0 }
+
+/// Sends what is waiting to go: the shared request, or this connection's own bytes.
+priv fn send_waiting(mut conn: Conn, desk: Desk) -> Sent needs { std.sys.Net } {
+    if is_bare(conn, desk) { return send_bytes(conn.fd, desk.request, mut conn.sent) }
     let how: Sent = send_bytes(conn.fd, conn.out, mut conn.sent)
     if how == .All {
         conn.out.clear()
@@ -110,24 +143,37 @@ priv fn send_waiting(mut conn: Conn, request: std.bytes.Bytes) -> Sent needs { s
 }
 
 @inline
-priv fn has_unsent(conn: Conn, request: std.bytes.Bytes) -> bool {
-    if conn.link is .Plain { conn.sent < request.len() } else { conn.out.len() > 0 }
+priv fn has_unsent(conn: Conn, desk: Desk) -> bool {
+    if is_bare(conn, desk) { conn.sent < desk.request.len() } else { conn.out.len() > 0 }
 }
 
 /// Sends, and has the poller say when there is room again if not all of it went.
 priv fn flush(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll } {
-    match send_waiting(mut conn, desk.request) {
+    match send_waiting(mut conn, desk) {
         .All => ()
         .Part => { let _ = listen_for(conn, std.sys.Interest.of(.Readable).with(.Writable), mut desk) }
-        .Broken => {
-            if conn.busy { desk.tally.io_errors += 1 }
-            give_up(mut conn)
-        }
+        .Broken => { desk.tally.io_errors += give_up(mut conn) }
     }
+}
+
+/// Sends the frames in `desk.frames`, encrypting them first under TLS.
+priv fn send_frames(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll } {
+    if desk.frames.len() == 0 { return }
+    if conn.link is .Plain { conn.out.push_bytes(desk.frames.view_of()) }
+    let sealed = try link_seal(mut conn.link, desk.frames.view_of(), mut conn.out)
+    desk.frames.clear()
+    if sealed is .Err(err) { on_tls_error(err, mut conn, mut desk) } else { flush(mut conn, mut desk) }
 }
 
 /// Sends the request on a ready connection, encrypting it first under TLS.
 priv fn send_request(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll } {
+    if desk.parallel > 0 {
+        if !conn.h2_open { h2_hello(mut desk.frames) }
+        conn.h2_open = true
+        h2_send(mut conn.h2, desk.h2, mut desk.frames)
+        send_frames(mut conn, mut desk)
+        return
+    }
     if (try link_seal(mut conn.link, desk.request.view_of(), mut conn.out)) is .Err(err) {
         on_tls_error(err, mut conn, mut desk)
         return
@@ -142,11 +188,13 @@ priv fn on_tls_error(err: tls.Error, mut conn: Conn, mut desk: Desk) needs { std
     // leaves no link, and the request itself must never go out unencrypted.
     let _ = send_bytes(conn.fd, conn.out, mut conn.sent)
     conn.out.clear()
-    if conn.busy {
-        desk.tally.tls_errors += 1
-        if desk.tally.tls_note.is_empty() { desk.tally.tls_note = tls_text(err) }
-    }
-    give_up(mut conn)
+    lose_to_tls(tls_text(err), mut conn, mut desk)
+}
+
+priv fn lose_to_tls(note: str, mut conn: Conn, mut desk: Desk) {
+    let lost: u64 = give_up(mut conn)
+    desk.tally.tls_errors += lost
+    if lost > 0 && desk.tally.tls_note.is_empty() { desk.tally.tls_note = note.clone() }
 }
 
 priv fn start_tls(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
@@ -155,8 +203,7 @@ priv fn start_tls(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.P
         .Ok(raw) => { for i in 0u64..32 { seed[i] = raw[i] } }
         // Without real randomness the encryption would be worthless.
         .Err(_) => {
-            desk.tally.io_errors += 1
-            give_up(mut conn)
+            desk.tally.io_errors += give_up(mut conn)
             return
         }
     }
@@ -168,28 +215,64 @@ priv fn start_tls(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.P
 
 /// Moves the handshake on, and sends the request as soon as it is done.
 priv fn step_tls(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll } {
-    if (try link_shake(mut conn.link, mut conn.wire, mut conn.out)) is .Err(err) {
-        on_tls_error(err, mut conn, mut desk)
-        return
+    match (try link_shake(mut conn.link, mut conn.wire, mut conn.out)) {
+        .Err(err) => on_tls_error(err, mut conn, mut desk)
+        .Ok(chosen) => {
+            if !(conn.link is .Open { .. }) {
+                flush(mut conn, mut desk)
+            } else if desk.parallel > 0 && chosen != .Some("h2") {
+                lose_to_tls("server does not support HTTP/2", mut conn, mut desk)
+            } else {
+                send_request(mut conn, mut desk)
+            }
+        }
     }
-    if conn.link is .Open { .. } { send_request(mut conn, mut desk) } else { flush(mut conn, mut desk) }
 }
 
 // Starting a request
 
-/// Begins a request that was due at `due`, dialling first if the socket is finished. `conn.busy`
-/// is false afterwards if it already failed.
+/// Begins a request that was due at `due`, dialling first if the socket is finished.
 priv fn begin_request(plan: Plan, due: u64, now: u64, mut conn: Conn, mut desk: Desk)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
+    let started: u64 = if plan.correct { due } else { now }
+    let expires: u64 = add_time(now, plan.timeout_ns)
+    if desk.parallel > 0 {
+        begin_stream(plan, Stream { started, expires }, now, mut conn, mut desk)
+        return
+    }
     conn.began = now
-    conn.started = if plan.correct { due } else { now }
-    conn.expires = add_time(now, plan.timeout_ns)
+    conn.started = started
+    conn.expires = expires
     conn.rx.clear()
     reply_reset(mut conn.reply, plan.no_body)
     if conn.link is .Plain { conn.sent = 0 }
     conn.busy = true
     if conn.stale { dial(plan, mut conn, mut desk) } else { send_request(mut conn, mut desk) }
+}
+
+/// The same with HTTP/2, where other requests may be under way on this connection. They are sent
+/// together afterwards, by `send_round`.
+priv fn begin_stream(plan: Plan, stream: Stream, now: u64, mut conn: Conn, mut desk: Desk)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    conn.busy = true
+    if conn.stale {
+        conn.began = now
+        conn.expires = stream.expires
+        conn.rx.clear()
+        conn.h2 = H2 {}
+        conn.h2_open = false
+        conn.h2.streams.push(stream)
+        dial(plan, mut conn, mut desk)
+        return
+    }
+    conn.h2.streams.push(stream)
+    // It goes out with the others of this round, or once the connection is ready.
+    if conn.h2_open && !conn.unsent {
+        conn.unsent = true
+        desk.unsent.push(conn.slot)
+    }
 }
 
 /// Replaces the finished socket with a new connection.
@@ -204,8 +287,7 @@ priv fn dial(plan: Plan, mut conn: Conn, mut desk: Desk)
             fd
         }
         .Err(_) => {
-            desk.tally.connect_errors += 1
-            give_up(mut conn)
+            desk.tally.connect_errors += give_up(mut conn)
             return
         }
     }
@@ -217,8 +299,7 @@ priv fn dial(plan: Plan, mut conn: Conn, mut desk: Desk)
     conn.stale = false
     let want = std.sys.Interest.of(if conn.connecting { .Writable } else { .Readable })
     if (try std.sys.Poll.register_fd(mut desk.poller, conn.fd.borrow(), std.sys.Token { raw: conn.slot }, want)) is .Err {
-        desk.tally.connect_errors += 1
-        give_up(mut conn)
+        desk.tally.connect_errors += give_up(mut conn)
         return
     }
     if conn.connecting {
@@ -237,8 +318,7 @@ priv fn on_dialled(plan: Plan, mut conn: Conn, mut desk: Desk)
     if (try std.sys.Net.connect_finish(conn.fd)) is .Ok && listen_for(conn, std.sys.Interest.of(.Readable), mut desk) {
         on_connected(mut conn, mut desk)
     } else {
-        desk.tally.connect_errors += 1
-        give_up(mut conn)
+        desk.tally.connect_errors += give_up(mut conn)
     }
 }
 
@@ -269,20 +349,32 @@ priv fn read_reply(mut conn: Conn, mut tally: Tally) needs { std.sys.Clock } {
             if conn.reply.close || used != conn.rx.len() { conn.stale = true }
             finish(mut conn, mut tally)
         }
-        .Bad => {
-            tally.bad_errors += 1
-            give_up(mut conn)
-        }
+        .Bad => { tally.bad_errors += give_up(mut conn) }
     }
+}
+
+/// The same with HTTP/2, where the bytes can hold parts of several replies.
+priv fn read_frames(mut conn: Conn, mut desk: Desk) needs { std.sys.Clock } {
+    let used: u64 = 0
+    let fine: bool = h2_feed(mut conn.h2, conn.rx.view_of(), mut used, desk.h2, std.sys.Clock.now(), mut desk.tally, mut desk.frames)
+    conn.rx.consume(used)
+    for stream in conn.h2.again { desk.again.push(stream) }
+    conn.h2.again.clear()
+    // A server that asks for answers and never reads them would fill the memory.
+    if !fine || conn.out.len() > OUT_MAX {
+        desk.tally.bad_errors += give_up(mut conn)
+        desk.frames.clear()
+        return
+    }
+    conn.busy = conn.h2.streams.len() > 0
+    if !conn.busy && conn.h2.draining { conn.stale = true }
 }
 
 /// The server has nothing more to say. `clean` is whether it said so itself, so that a reply
 /// that runs until the end can be believed.
 priv fn on_end(clean: bool, mut conn: Conn, mut tally: Tally) needs { std.sys.Clock } {
-    if conn.busy {
-        if clean && conn.reply.phase == .UntilClose { finish(mut conn, mut tally) } else { tally.closed_errors += 1 }
-    }
-    give_up(mut conn)
+    if conn.busy && clean && conn.reply.phase == .UntilClose { finish(mut conn, mut tally) }
+    tally.closed_errors += give_up(mut conn)
 }
 
 /// Reads from a socket that has something to say. `conn.busy` is false afterwards if its request
@@ -291,7 +383,7 @@ priv fn on_readable(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys
     if conn.rx.len() == 0 { std.mem.swap(mut conn.rx, mut desk.rx) }
     if conn.wire.len() == 0 { std.mem.swap(mut conn.wire, mut desk.wire) }
     read_some(mut conn, mut desk)
-    if !conn.busy { conn.rx.clear() }
+    if desk.parallel > 0 { send_frames(mut conn, mut desk) } else if !conn.busy { conn.rx.clear() }
     // Hand the warm buffers back, unless they hold the start of something.
     if conn.rx.len() == 0 && conn.rx.cap() > desk.rx.cap() { std.mem.swap(mut conn.rx, mut desk.rx) }
     if conn.wire.len() == 0 && conn.wire.cap() > desk.wire.cap() { std.mem.swap(mut conn.wire, mut desk.wire) }
@@ -302,11 +394,18 @@ priv fn read_some(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.P
     let got = if plain { try std.sys.Net.recv_upto(conn.fd, mut conn.rx, READ_CHUNK) } else { try std.sys.Net.recv_upto(conn.fd, mut conn.wire, READ_CHUNK) }
     match got {
         .Ok(0) => on_end(plain, mut conn, mut desk.tally)
-        .Ok(_) => if plain { read_reply(mut conn, mut desk.tally) } else { read_encrypted(mut conn, mut desk) }
+        .Ok(_) => {
+            if !plain {
+                read_encrypted(mut conn, mut desk)
+            } else if desk.parallel > 0 {
+                read_frames(mut conn, mut desk)
+            } else {
+                read_reply(mut conn, mut desk.tally)
+            }
+        }
         .Err(err) => {
             if err.kind is .WouldBlock || err.is_interrupted() { return }
-            if conn.busy { desk.tally.io_errors += 1 }
-            give_up(mut conn)
+            desk.tally.io_errors += give_up(mut conn)
         }
     }
 }
@@ -320,6 +419,10 @@ priv fn read_encrypted(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.
         match (try link_open(mut conn.link, mut conn.wire, mut conn.rx, mut conn.out)) {
             .Ok(.NeedMore) => break
             .Ok(.Handled) => ()
+            .Ok(.Data) if desk.parallel > 0 => {
+                read_frames(mut conn, mut desk)
+                if conn.stale { return }
+            }
             .Ok(.Data) => {
                 if conn.busy {
                     read_reply(mut conn, mut desk.tally)

@@ -14,6 +14,7 @@ OHA = os.environ.get("OHA", "oha")
 K6_SCRIPT = HERE + "/k6.js"
 
 TOOLS = ["boha", "wrk", "ab", "oha", "bombardier", "hey", "k6"]
+HTTP2_TOOLS = ["boha", "h2load", "oha", "bombardier", "hey", "k6"]
 
 
 def command(tool, url, conns, seconds):
@@ -38,9 +39,19 @@ def command(tool, url, conns, seconds):
     raise ValueError(tool)
 
 
-def run(tool, url, conns=50, seconds=5):
-    """Runs `tool` and answers its requests per second and its peak memory in MB."""
+def http2_command(tool, url, conns, seconds, parallel):
+    """The same with HTTP/2 and `parallel` requests at once on each connection. Only the first three can do more than 1."""
+    c, s, p = str(conns), str(seconds), str(parallel)
+    if tool == "h2load":
+        return ["h2load", "-D", s, "-c", c, "-m", p, "-t", "2", url], r"finished in [\d.]+s, ([\d.]+) req/s"
     args, speed = command(tool, url, conns, seconds)
+    more = {"boha": ["--http2", "-p", p], "oha": ["--http2", "-p", p], "bombardier": ["--http2"], "hey": ["-h2"], "k6": []}[tool]
+    return [*args[:-1], *more, args[-1]], speed
+
+
+def run(tool, url, conns=50, seconds=5, parallel=0):
+    """Runs `tool` and answers its requests per second and its peak memory in MB. With `parallel`, over HTTP/2."""
+    args, speed = http2_command(tool, url, conns, seconds, parallel) if parallel else command(tool, url, conns, seconds)
     done = subprocess.run(["/usr/bin/time", "-f", "PEAK_KB %M", *args], capture_output=True, text=True)
     output = done.stdout + done.stderr
     found = re.search(speed, output)

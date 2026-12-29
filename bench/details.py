@@ -34,7 +34,10 @@ for i in range(5):
         times[tool].append((half, most))
 for tool, seen in times.items():
     halves, mosts = zip(*seen)
-    print(f"  {tool:5} half within {min(halves):.3f} to {max(halves):.3f} ms, 99% within {min(mosts):.3f} to {max(mosts):.3f} ms", flush=True)
+    print(
+        f"  {tool:5} half within {min(halves):.3f} to {max(halves):.3f} ms, 99% within {min(mosts):.3f} to {max(mosts):.3f} ms",
+        flush=True,
+    )
 
 for name, url, count in (
     ("HTTP", "http://127.0.0.1:9300/", "100000"),

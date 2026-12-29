@@ -18,7 +18,7 @@ priv const QUICK_SHARED_NS: u64 = 200000
 /// The longest that a connection from another thread waits to be noticed.
 priv const POST_NS: u64 = 1000000
 
-/// The slots of idle connections, longest idle first, going round in a fixed space.
+/// The slots of connections with room for a request, longest there first, going round in a fixed space.
 priv struct Ring {
     priv slots: Vec<u64>
     priv first: u64 = 0
@@ -55,13 +55,15 @@ priv struct Worker {
     priv idle: Ring
     /// Slots whose connection moved to another thread.
     priv empty: Vec<u64> = []
+    /// How many requests this thread has begun.
+    priv begun: u64 = 0
 }
 
 priv fn worker_new(plan: Plan, share: u64, move poller: std.sys.Poller) -> Worker needs { std.sys.Net } {
     let request = std.bytes.Bytes.with_capacity(plan.request.len())
     request.push_bytes(plan.request.view_of())
     let client: Option<tls.Client> = match plan.secure {
-        .Some(s) => .Some(tls.Client.from_shared(s.name.clone(), s.roots.share(), ["http/1.1"], []))
+        .Some(s) => .Some(tls.Client.from_shared(s.name.clone(), s.roots.share(), [if plan.parallel > 0 { "h2" } else { "http/1.1" }], []))
         .None => .None
     }
     let family: std.sys.IpFamily = plan.addr.family()
@@ -73,9 +75,10 @@ priv fn worker_new(plan: Plan, share: u64, move poller: std.sys.Poller) -> Worke
             .Ok(fd) => conns.push(Conn { slot, fd: move fd })
             .Err(_) => break
         }
+        conns[slot].listed = true
         ring_push(mut idle, slot)
     }
-    Worker { desk: Desk { poller: move poller, request, client: move client }, family, conns: move conns, idle }
+    Worker { desk: Desk { poller: move poller, request, client: move client, h2: plan.h2.clone(), parallel: plan.parallel }, family, conns: move conns, idle }
 }
 
 /// Closes everything and gives back what was counted.
@@ -91,16 +94,49 @@ priv fn worker_close(move w: Worker) -> Tally needs { std.sys.Net, std.sys.Poll 
 
 /// How many requests are under way.
 @inline
-priv fn under_way(w: Worker) -> u64 { w.conns.len() - w.empty.len() - w.idle.len }
+priv fn under_way(w: Worker) -> u64 { w.begun - w.desk.tally.hist.count - tally_errors(w.desk.tally) }
+
+/// Lists a connection as having room for a request, if it has any and is not listed yet.
+@inline
+priv fn list_idle(mut idle: Ring, mut conn: Conn, parallel: u64) {
+    if conn.listed || !has_room(conn, parallel) { return }
+    conn.listed = true
+    ring_push(mut idle, conn.slot)
+}
+
+/// Takes the first connection off the list that still has room. One that lost it since, because the
+/// server is closing it or allows less than it did, comes back once its requests are over.
+@inline
+priv fn next_idle(mut w: Worker) -> Option<u64> {
+    while w.idle.len > 0 {
+        let slot: u64 = ring_pop(mut w.idle)
+        w.conns[slot].listed = false
+        if has_room(w.conns[slot], w.desk.parallel) { return .Some(slot) }
+    }
+    .None
+}
 
 /// Gives a connection from another thread a slot here.
 priv fn settle(move conn: Conn, mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
     let c: Conn = move conn
     let slot: u64 = w.empty.pop() ?? w.conns.len()
     c.slot = slot
+    c.listed = true
     if (try std.sys.Poll.register_fd(mut w.desk.poller, c.fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err { c.stale = true }
     if slot == w.conns.len() { w.conns.push(move c) } else { conn_close(std.mem.replace(mut w.conns[slot], move c)) }
     ring_push(mut w.idle, slot)
+}
+
+/// Sends the HTTP/2 requests that began in this round, all those on one connection at once.
+priv fn send_round(mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..w.desk.unsent.len() {
+        let slot: u64 = w.desk.unsent[i]
+        w.conns[slot].unsent = false
+        if !w.conns[slot].h2_open { continue }
+        send_request(mut w.conns[slot], mut w.desk)
+        list_idle(mut w.idle, mut w.conns[slot], w.desk.parallel)
+    }
+    w.desk.unsent.clear()
 }
 
 /// Handles what the poller reported about one connection.
@@ -108,37 +144,51 @@ priv fn on_event(plan: Plan, ev: std.sys.PollEvent, mut conn: Conn, mut desk: De
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     if !conn.busy {
-        // Without TLS, an idle socket only ever reports that the server hung up.
-        if conn.link is .Plain || conn.stale { conn.stale = true } else { on_readable(mut conn, mut desk) }
+        // Without TLS or HTTP/2, an idle socket only ever reports that the server hung up.
+        if is_bare(conn, desk) || conn.stale { conn.stale = true } else { on_readable(mut conn, mut desk) }
         if conn.stale { stop_listening(conn, mut desk) }
+        list_idle(mut idle, mut conn, desk.parallel)
         return
     }
     if conn.connecting {
         on_dialled(plan, mut conn, mut desk)
     } else {
         // A broken send shows up as a readable error next.
-        if ev.writable && has_unsent(conn, desk.request) && send_waiting(mut conn, desk.request) == .All {
+        if ev.writable && (!has_unsent(conn, desk) || send_waiting(mut conn, desk) == .All) {
             let _ = listen_for(conn, std.sys.Interest.of(.Readable), mut desk)
         }
         if ev.readable || ev.hangup || ev.error { on_readable(mut conn, mut desk) }
         // Answered before the request was fully sent: the rest would corrupt the next one.
-        if !conn.busy && (plan.one_shot || has_unsent(conn, desk.request)) { conn.stale = true }
+        if !conn.busy && (plan.one_shot || (desk.parallel == 0 && has_unsent(conn, desk))) { conn.stale = true }
     }
-    if !conn.busy { ring_push(mut idle, conn.slot) }
+    list_idle(mut idle, mut conn, desk.parallel)
 }
 
 /// Gives up on every request that has run out of time, and answers when the next one could.
-priv fn end_late(now: u64, shortest: u64, mut w: Worker) -> u64 {
+priv fn end_late(now: u64, shortest: u64, mut w: Worker) -> u64 needs { std.sys.Net, std.sys.Poll } {
     let next: u64 = add_time(now, shortest)
     for slot in 0..w.conns.len() {
         if !w.conns[slot].busy { continue }
+        if w.conns[slot].h2_open {
+            let late: u64 = h2_expire(mut w.conns[slot].h2, now, mut w.desk.frames)
+            w.desk.tally.timeout_errors += late
+            for s in w.conns[slot].h2.streams { next = std.num.min<u64>(next, s.expires) }
+            if w.conns[slot].h2.streams.is_empty() {
+                // Nothing came back in time, so this connection may well be dead.
+                let _ = give_up(mut w.conns[slot])
+                w.desk.frames.clear()
+            } else {
+                send_frames(mut w.conns[slot], mut w.desk)
+            }
+            list_idle(mut w.idle, mut w.conns[slot], w.desk.parallel)
+            continue
+        }
         if w.conns[slot].expires > now {
             next = std.num.min<u64>(next, w.conns[slot].expires)
             continue
         }
-        w.desk.tally.timeout_errors += 1
-        give_up(mut w.conns[slot])
-        ring_push(mut w.idle, slot)
+        w.desk.tally.timeout_errors += give_up(mut w.conns[slot])
+        list_idle(mut w.idle, mut w.conns[slot], w.desk.parallel)
     }
     next
 }
@@ -193,12 +243,13 @@ priv fn run_thread(run: Run, me: u64, cpu: Option<u64>) -> Tally
     let shortest: u64 = std.num.min<u64>(run.plan.timeout_ns, run.plan.connect_timeout_ns)
     let next_late: u64 = add_time(std.sys.Clock.now(), shortest)
     let next_share: u64 = if run.plan.live.is_empty() { NEVER } else { 0 }
-    // With a set rate there is time to sleep, and a new TLS connection is never quick.
-    let patience: Option<Patience> = if run.plan.rate > 0 || (run.plan.one_shot && run.plan.secure is .Some) { .None } else { .Some(Patience {}) }
+    // With a set rate there is time to sleep, and a new TLS connection is never quick. With several
+    // requests on each connection, the longer the wait, the more replies one look finds.
+    let patience: Option<Patience> = if run.plan.rate > 0 || run.plan.parallel > 1 || (run.plan.one_shot && run.plan.secure is .Some) { .None } else { .Some(Patience {}) }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     loop {
         let now: u64 = std.sys.Clock.now()
-        if cpu is .Some && !all_claimed {
+        if cpu is .Some && (!all_claimed || !w.desk.again.is_empty()) {
             decide(mut sorter, now, run.claimed.load(.Relaxed), run.exchange)
             loop {
                 let next: Option<Conn> = take_waiting(mut sorter, run.exchange)
@@ -211,19 +262,29 @@ priv fn run_thread(run: Run, me: u64, cpu: Option<u64>) -> Tally
 
         // Send only after every waiting reply is read and timed, so sending to one connection
         // never delays the clock on another, and the server gets its requests in groups.
-        while w.idle.len > 0 && !all_claimed {
+        while !w.desk.again.is_empty() {
+            let .Some(slot) = next_idle(mut w) else { break }
+            let stream: Stream = w.desk.again[w.desk.again.len() - 1]
+            w.desk.again.truncate(w.desk.again.len() - 1)
+            begin_stream(run.plan, stream, now, mut w.conns[slot], mut w.desk)
+            list_idle(mut w.idle, mut w.conns[slot], w.desk.parallel)
+        }
+        while w.idle.len > 0 && !all_claimed && w.desk.again.is_empty() {
             if in_hand is .None { in_hand = claim(run, now) }
             let .Some(due) = in_hand else {
                 all_claimed = true
                 break
             }
             if due > now { break }
+            let .Some(slot) = next_idle(mut w) else { break }
             in_hand = .None
-            let slot: u64 = ring_pop(mut w.idle)
+            w.begun += 1
             begin_request(run.plan, due, now, mut w.conns[slot], mut w.desk)
-            if !w.conns[slot].busy { ring_push(mut w.idle, slot) }
+            list_idle(mut w.idle, mut w.conns[slot], w.desk.parallel)
             now = std.sys.Clock.now()
         }
+
+        send_round(mut w)
 
         if now >= next_share {
             next_share = now + TICK_NS / 2

@@ -11,6 +11,9 @@ pub struct Plan {
     pub addr: std.sys.SocketAddr
     /// The exact bytes of one request.
     pub request: Vec<u8>
+    /// The same for HTTP/2, and how many of them to have under way on each connection. 0 for HTTP/1.1.
+    pub h2: H2Request
+    pub parallel: u64 = 0
     /// Set for https.
     pub secure: Option<Secure> = .None
     /// Whether to dial again for every request.

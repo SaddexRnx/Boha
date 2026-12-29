@@ -16,18 +16,24 @@ pub fn link_end(move link: Link) {
     }
 }
 
-/// Moves the handshake on with what is in `wire`. Send `out` afterwards even on failure: it can
-/// hold the alert that tells the server why.
-pub fn link_shake(mut link: Link, mut wire: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { tls.Error } {
+/// Moves the handshake on with what is in `wire`, and answers which protocol the server chose once
+/// it is done. Send `out` afterwards even on failure: it can hold the alert that tells the server why.
+pub fn link_shake(mut link: Link, mut wire: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<str> fails { tls.Error } {
     match std.mem.replace<Link>(mut link, .Plain) {
-        .Plain => ()
-        .Open { session } => link_end(std.mem.replace<Link>(mut link, .Open { session }))
-        .Shaking { hs } => {
-            let next: Link = match (move hs).step(mut wire, mut out)? {
-                .NeedMore { hs: waiting } => .Shaking { hs: waiting }
-                .Established { session, .. } => .Open { session }
+        .Plain => .None
+        .Open { session } => {
+            link_put(mut link, .Open { session })
+            .None
+        }
+        .Shaking { hs } => match (move hs).step(mut wire, mut out)? {
+            .NeedMore { hs: waiting } => {
+                link_put(mut link, .Shaking { hs: waiting })
+                .None
             }
-            link_end(std.mem.replace<Link>(mut link, move next))
+            .Established { session, peer } => {
+                link_put(mut link, .Open { session })
+                peer.alpn.clone()
+            }
         }
     }
 }
@@ -78,6 +84,7 @@ pub fn tls_text(err: tls.Error) -> str {
         }
         .Alert { code, .. } => match code {
             70 => "server does not support TLS 1.3"
+            120 => "server does not support HTTP/2"
             _ => "server refused the TLS connection (alert $code)"
         }
         .Protocol { rule, .. } => match rule {

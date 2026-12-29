@@ -2,7 +2,7 @@
 namespace boha
 
 /// Keep in step with `package.blood`.
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.2.0"
 
 @derive(cli.Command)
 @cli.Command(name: "boha")
@@ -35,6 +35,10 @@ pub struct Options {
     content_type: Option<str>,
     @cli.Command(help: "Extra trusted certificates (PEM file), for your own https servers")
     cacert: Option<str>,
+    @cli.Command(help: "Use HTTP/2")
+    http2: bool,
+    @cli.Command(short: "p", help: "With --http2, requests at once on each connection", default: "1")
+    parallel: u64,
     @cli.Command(help: "Open a new connection for every request")
     disable_keepalive: bool,
     @cli.Command(short: "r", help: "Follow up to this many redirects first, then test the page they lead to", default: "0")
@@ -83,13 +87,14 @@ priv fn plan_for(ask: Ask, o: Options) -> Plan needs { std.sys.Net, std.sys.Dns,
     let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(hosts, target.port) catch { _ => fail Usage { message: "could not read the address of ${target.host}" } }
     if addrs.is_empty() { fail Usage { message: "no address for ${target.host}" } }
     let addr: std.sys.SocketAddr = answering(addrs)
+    let h2: H2Request = if o.http2 { h2_request_of(target, ask.method, ask.headers, ask.body)? } else { H2Request {} }
     let secure: Option<Secure> = if target.secure {
         let name: tls.ServerName = tls.ServerName.parse(target.host) catch { _ => fail Usage { message: "not a name a certificate can have: ${target.host}" } }
         .Some(Secure { name, roots: std.sync.Shared.new<tls.TrustStore>(trust(o.cacert)?) })
     } else {
         .None
     }
-    Plan { addr, request, secure: move secure, one_shot: o.disable_keepalive, no_body: ask.method == "HEAD", requests: 1, conns: 1, threads: 1 }
+    Plan { addr, request, h2, secure: move secure, one_shot: o.disable_keepalive, no_body: ask.method == "HEAD", requests: 1, conns: 1, threads: 1 }
 }
 
 /// The first of `addrs` that accepts a connection, or simply the first when none does. A name such
@@ -147,6 +152,10 @@ priv fn go(o: Options) -> u8
     let headers: Vec<str> = o.header.clone()
     if o.content_type is .Some(kind) { headers.push("Content-Type: $kind") }
     let ask = Ask { url: o.url.clone(), method: std.text.ascii_upper_str(o.method), headers, body }
+    if o.parallel == 0 || o.parallel > 1000 { fail Usage { message: "-p is from 1 to 1000" } }
+    if o.parallel > 1 && !o.http2 { fail Usage { message: "-p needs --http2: HTTP/1.1 answers one request at a time" } }
+    if o.parallel > 1 && o.disable_keepalive { fail Usage { message: "--disable-keepalive leaves only one request on each connection, so -p can't be more than 1" } }
+    // Redirects are looked up with HTTP/1.1, which nearly every server speaks as well.
     let hops: u64 = 0
     while hops < o.redirect {
         let probe: Plan = plan_for(ask, o)?
@@ -167,6 +176,7 @@ priv fn go(o: Options) -> u8
     plan.requests = if duration_ns == NEVER { o.requests } else { NEVER - 1 }
     plan.conns = o.connections
     plan.threads = if o.worker_threads == 0 { std.tasks.Tasks.width() } else { o.worker_threads }
+    plan.parallel = if o.http2 { o.parallel } else { 0 }
     plan.rate = o.rate
     plan.duration_ns = duration_ns
     plan.timeout_ns = timeout_ns

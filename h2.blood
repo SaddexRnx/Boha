@@ -1,0 +1,623 @@
+/// HTTP/2 (RFC 9113), as much of it as a load tester needs: it sends the same request over and over,
+/// several at once on one connection, and counts the replies without keeping them. Nothing here
+/// touches a socket. Frames from the server go in, and frames for it come out.
+namespace boha
+
+priv const FRAME_HEAD: u64 = 9
+/// The largest frame either side may send unless told otherwise. boha never asks for larger ones.
+priv const FRAME_MAX: u64 = 16384
+priv const WINDOW_MAX: i64 = 2147483647
+priv const FIRST_WINDOW: i64 = 65535
+/// How much may arrive before the server is told that there is room for as much again.
+priv const REFILL: u64 = 1073741824
+priv const LAST_ID: u32 = 2147483647
+/// How often one request is sent again when the server says it never looked at it.
+priv const TRIES: u64 = 10
+/// Frames in a row that finish nothing, after which the server is only wasting our time.
+priv const IDLE_FRAMES: u64 = 100000
+
+priv const DATA: u8 = 0
+priv const HEADERS: u8 = 1
+priv const RESET: u8 = 3
+priv const SETTINGS: u8 = 4
+priv const PUSH: u8 = 5
+priv const PING: u8 = 6
+priv const GOAWAY: u8 = 7
+priv const WINDOW: u8 = 8
+priv const CONTINUATION: u8 = 9
+
+priv const END_STREAM: u8 = 1
+/// On SETTINGS and PING, the same bit says that this answers one of ours.
+priv const ACK: u8 = 1
+priv const END_HEADERS: u8 = 4
+priv const PADDED: u8 = 8
+priv const PRIORITY: u8 = 32
+
+priv const REFUSED: u32 = 7
+priv const CANCEL: u32 = 8
+
+/// The request, ready for frames.
+pub struct H2Request {
+    /// The compressed header block.
+    pub block: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// One request under way.
+@derive(Copy)
+priv struct Stream {
+    /// 0 until it is sent.
+    priv id: u32 = 0
+    priv started: u64
+    priv expires: u64
+    priv tries: u64 = 0
+    priv status: u64 = 0
+    priv body: u64 = 0
+    /// How much has arrived since the server was last told of more room.
+    priv taken: u64 = 0
+    /// How much of the request's body is still to go, and how much the server has room for.
+    priv unsent: u64 = 0
+    priv window: i64 = 0
+}
+
+/// One connection.
+priv struct H2 {
+    priv streams: Vec<Stream> = []
+    priv next_id: u32 = 1
+    /// How much the server has room for on the whole connection, and on each new stream.
+    priv window: i64 = FIRST_WINDOW
+    priv stream_window: i64 = FIRST_WINDOW
+    /// How many streams the server allows at once.
+    priv most: u64 = 100
+    priv taken: u64 = 0
+    /// Whether the server has sent its settings, which must come first.
+    priv settled: bool = false
+    /// Whether the server takes no new requests here.
+    priv draining: bool = false
+    /// A header block that has not all arrived, and what the frame that began it said.
+    priv block: Vec<u8> = []
+    priv block_id: u32 = 0
+    priv block_ends: bool = false
+    priv idle_frames: u64 = 0
+    /// Requests that the server says it never looked at.
+    priv again: Vec<Stream> = []
+}
+
+// Writing frames
+
+priv fn put_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v >> 24).to_u8())
+    out.push_byte(((v >> 16) & 255).to_u8())
+    out.push_byte(((v >> 8) & 255).to_u8())
+    out.push_byte((v & 255).to_u8())
+}
+
+priv fn put_head(mut out: std.bytes.Bytes, size: u64, kind: u8, flags: u8, id: u32) {
+    out.push_byte(((size >> 16) & 255).to_u8())
+    out.push_byte(((size >> 8) & 255).to_u8())
+    out.push_byte((size & 255).to_u8())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    put_u32(mut out, id)
+}
+
+/// A frame that holds just one number, as RST_STREAM and WINDOW_UPDATE do.
+priv fn put_number(mut out: std.bytes.Bytes, kind: u8, id: u32, v: u32) {
+    put_head(mut out, 4, kind, 0, id)
+    put_u32(mut out, v)
+}
+
+/// Starts a connection. The settings say: compress without a shared table, so that replies can be
+/// read on their own; send nothing that was not asked for; and there is all the room there can be.
+priv fn h2_hello(mut out: std.bytes.Bytes) {
+    out.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    let settings: [(u8, u32); 3] = [(1, 0), (2, 0), (4, WINDOW_MAX.to_u32())]
+    put_head(mut out, 18, SETTINGS, 0, 0)
+    for (key, value) in settings {
+        out.push_byte(0)
+        out.push_byte(key)
+        put_u32(mut out, value)
+    }
+    put_number(mut out, WINDOW, 0, (WINDOW_MAX - FIRST_WINDOW).to_u32())
+}
+
+/// Sends every request that is waiting to go.
+priv fn h2_send(mut h: H2, request: H2Request, mut out: std.bytes.Bytes) {
+    let size: u64 = request.body.len()
+    for i in 0..h.streams.len() {
+        if h.streams[i].id != 0 { continue }
+        h.streams[i].id = h.next_id
+        h.next_id += 2
+        h.streams[i].unsent = size
+        h.streams[i].window = h.stream_window
+        put_head(mut out, request.block.len(), HEADERS, END_HEADERS | (if size == 0 { END_STREAM } else { 0u8 }), h.streams[i].id)
+        out.push_bytes(request.block.view_of())
+    }
+    if h.next_id >= LAST_ID { h.draining = true }
+    if size > 0 { h2_send_bodies(mut h, request.body, mut out) }
+}
+
+/// Sends as much of the bodies as the server has room for.
+priv fn h2_send_bodies(mut h: H2, body: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    for i in 0..h.streams.len() {
+        while h.streams[i].unsent > 0 && h.streams[i].id != 0 {
+            let room: i64 = std.num.min<i64>(h.window, h.streams[i].window)
+            if room <= 0 { break }
+            let n: u64 = std.num.min<u64>(std.num.min<u64>(h.streams[i].unsent, FRAME_MAX), room.to_u64())
+            let from: u64 = body.len() - h.streams[i].unsent
+            h.streams[i].unsent -= n
+            h.streams[i].window -= n.to_i64()
+            h.window -= n.to_i64()
+            put_head(mut out, n, DATA, if h.streams[i].unsent == 0 { END_STREAM } else { 0u8 }, h.streams[i].id)
+            out.push_bytes(body.view_of()[from..from + n])
+        }
+    }
+}
+
+/// Gives up on the requests that have run out of time, and answers how many.
+priv fn h2_expire(mut h: H2, now: u64, mut out: std.bytes.Bytes) -> u64 {
+    let late: u64 = 0
+    let i: u64 = 0
+    while i < h.streams.len() {
+        if h.streams[i].expires > now {
+            i += 1
+            continue
+        }
+        if h.streams[i].id != 0 { put_number(mut out, RESET, h.streams[i].id, CANCEL) }
+        let _ = take_stream(mut h, i)
+        late += 1
+    }
+    late
+}
+
+// Reading frames
+
+priv fn get_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+/// Takes stream `i` off the list, whose order means nothing.
+priv fn take_stream(mut h: H2, i: u64) -> Stream {
+    let last: u64 = h.streams.len() - 1
+    let s: Stream = h.streams[i]
+    h.streams[i] = h.streams[last]
+    h.streams.truncate(last)
+    s
+}
+
+priv fn find_stream(h: H2, id: u32) -> Option<u64> {
+    for i in 0..h.streams.len() { if h.streams[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether a frame may name stream `id`: one that boha opened, even if it is over by now.
+priv fn was_opened(h: H2, id: u32) -> bool { id & 1 == 1 && id < h.next_id }
+
+/// Counts a complete reply.
+priv fn h2_finish(mut h: H2, i: u64, now: u64, mut tally: Tally, mut out: std.bytes.Bytes) {
+    let s: Stream = take_stream(mut h, i)
+    // Answered without waiting for the whole body. The server doesn't want the rest.
+    if s.unsent > 0 { put_number(mut out, RESET, s.id, CANCEL) }
+    hist_add(mut tally.hist, if now > s.started { now - s.started } else { 0 })
+    tally.status[s.status] += 1
+    tally.bytes += s.body
+    h.idle_frames = 0
+}
+
+/// Has a request sent again that the server never looked at, unless that keeps happening.
+priv fn h2_retry(mut h: H2, i: u64, mut tally: Tally) {
+    let s: Stream = take_stream(mut h, i)
+    if s.tries + 1 >= TRIES {
+        tally.closed_errors += 1
+    } else {
+        h.again.push(Stream { started: s.started, expires: s.expires, tries: s.tries + 1 })
+    }
+}
+
+/// Reads the frames in `buf` that are complete; `at` comes back as how much of it was used. Replies
+/// that end are counted as having arrived at `now`. Answers whether the server kept to the rules.
+priv fn h2_feed(mut h: H2, buf: [u8], mut at: u64, request: H2Request, now: u64, mut tally: Tally, mut out: std.bytes.Bytes) -> bool {
+    while buf.len() - at >= FRAME_HEAD {
+        let size: u64 = (get_u32(buf, at) >> 8).to_u64()
+        if size > FRAME_MAX { return false }
+        if buf.len() - at < FRAME_HEAD + size { return true }
+        let kind: u8 = buf[at + 3]
+        let flags: u8 = buf[at + 4]
+        let id: u32 = get_u32(buf, at + 5) & LAST_ID
+        let p: [u8] = buf[at + FRAME_HEAD..at + FRAME_HEAD + size]
+        at += FRAME_HEAD + size
+        h.idle_frames += 1
+        if h.idle_frames > IDLE_FRAMES { return false }
+        if !h.settled && kind != SETTINGS { return false }
+        // Nothing may come between the parts of a header block.
+        if h.block_id != 0 && (kind != CONTINUATION || id != h.block_id) { return false }
+        let fine: bool = match kind {
+            DATA => on_data(mut h, id, flags, p, now, mut tally, mut out)
+            HEADERS => on_headers(mut h, id, flags, p, now, mut tally, mut out)
+            CONTINUATION => on_continuation(mut h, id, flags, p, now, mut tally, mut out)
+            RESET => on_reset(mut h, id, p, now, mut tally, mut out)
+            SETTINGS => on_settings(mut h, id, flags, p, request, mut out)
+            WINDOW => on_window(mut h, id, p, request, mut out)
+            GOAWAY => on_goaway(mut h, id, p, mut tally)
+            PING => on_ping(id, flags, p, mut out)
+            PUSH => false
+            // Kinds that boha doesn't know mean nothing to it, which is what the standard wants.
+            _ => true
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+/// Where the content of a frame lies, between its padding and `skip` bytes before it.
+priv fn unpad(flags: u8, p: [u8], skip: u64) -> Option<(u64, u64)> {
+    let from: u64 = skip
+    let to: u64 = p.len()
+    if flags & PADDED != 0 {
+        if to == 0 { return .None }
+        let pad: u64 = p[0].to_u64()
+        from += 1
+        if pad > to { return .None }
+        to -= pad
+    }
+    if from > to { .None } else { .Some((from, to)) }
+}
+
+priv fn on_data(mut h: H2, id: u32, flags: u8, p: [u8], now: u64, mut tally: Tally, mut out: std.bytes.Bytes) -> bool {
+    let .Some((from, to)) = unpad(flags, p, 0) else { return false }
+    if !was_opened(h, id) { return false }
+    // Padding takes up room too.
+    h.taken += p.len()
+    if h.taken >= REFILL {
+        put_number(mut out, WINDOW, 0, h.taken.to_u32())
+        h.taken = 0
+    }
+    // Some can still arrive for a request that boha gave up on.
+    let .Some(i) = find_stream(h, id) else { return true }
+    if h.streams[i].status == 0 { return false }
+    h.streams[i].body += to - from
+    h.streams[i].taken += p.len()
+    if to > from { h.idle_frames = 0 }
+    if flags & END_STREAM != 0 {
+        h2_finish(mut h, i, now, mut tally, mut out)
+    } else if h.streams[i].taken >= REFILL {
+        put_number(mut out, WINDOW, id, h.streams[i].taken.to_u32())
+        h.streams[i].taken = 0
+    }
+    true
+}
+
+priv fn on_headers(mut h: H2, id: u32, flags: u8, p: [u8], now: u64, mut tally: Tally, mut out: std.bytes.Bytes) -> bool {
+    let .Some((from, to)) = unpad(flags, p, if flags & PRIORITY != 0 { 5u64 } else { 0u64 }) else { return false }
+    if !was_opened(h, id) { return false }
+    let ends: bool = flags & END_STREAM != 0
+    if flags & END_HEADERS != 0 { return on_block(mut h, id, ends, p[from..to], now, mut tally, mut out) }
+    h.block_id = id
+    h.block_ends = ends
+    h.block.clear()
+    h.block.push_bytes(p[from..to])
+    true
+}
+
+priv fn on_continuation(mut h: H2, id: u32, flags: u8, p: [u8], now: u64, mut tally: Tally, mut out: std.bytes.Bytes) -> bool {
+    if h.block_id == 0 || h.block.len() + p.len() > MAX_HEAD { return false }
+    h.block.push_bytes(p)
+    if flags & END_HEADERS == 0 { return true }
+    h.block_id = 0
+    let block: Vec<u8> = std.mem.replace(mut h.block, [])
+    on_block(mut h, id, h.block_ends, block.view_of(), now, mut tally, mut out)
+}
+
+/// A whole header block: the head of a reply, an interim one, or what follows a body.
+priv fn on_block(mut h: H2, id: u32, ends: bool, block: [u8], now: u64, mut tally: Tally, mut out: std.bytes.Bytes) -> bool {
+    let .Some(i) = find_stream(h, id) else { return true }
+    if h.streams[i].status != 0 {
+        // Trailers. They must be the end.
+        if !ends { return false }
+    } else {
+        let .Some(status) = status_of(block) else { return false }
+        if status < 200 { return !ends && status != 101 }
+        h.streams[i].status = status
+    }
+    if ends { h2_finish(mut h, i, now, mut tally, mut out) }
+    true
+}
+
+priv fn on_reset(mut h: H2, id: u32, p: [u8], now: u64, mut tally: Tally, mut out: std.bytes.Bytes) -> bool {
+    if p.len() != 4 || !was_opened(h, id) { return false }
+    let .Some(i) = find_stream(h, id) else { return true }
+    if get_u32(p, 0) == REFUSED {
+        h2_retry(mut h, i, mut tally)
+    } else {
+        let _ = take_stream(mut h, i)
+        tally.closed_errors += 1
+    }
+    true
+}
+
+priv fn on_settings(mut h: H2, id: u32, flags: u8, p: [u8], request: H2Request, mut out: std.bytes.Bytes) -> bool {
+    if id != 0 { return false }
+    if flags & ACK != 0 { return p.is_empty() && h.settled }
+    if p.len() % 6 != 0 { return false }
+    h.settled = true
+    let at: u64 = 0
+    while at < p.len() {
+        let key: u32 = p[at].to_u32() * 256 + p[at + 1].to_u32()
+        let value: i64 = get_u32(p, at + 2).to_i64()
+        at += 6
+        if key == 3 { h.most = value.to_u64() }
+        if key == 4 {
+            // Counts for the streams under way as well, which can leave them less than nothing.
+            if value > WINDOW_MAX { return false }
+            for i in 0..h.streams.len() { if h.streams[i].id != 0 { h.streams[i].window += value - h.stream_window } }
+            h.stream_window = value
+        }
+    }
+    put_head(mut out, 0, SETTINGS, ACK, 0)
+    h2_send_bodies(mut h, request.body, mut out)
+    true
+}
+
+priv fn on_window(mut h: H2, id: u32, p: [u8], request: H2Request, mut out: std.bytes.Bytes) -> bool {
+    if p.len() != 4 { return false }
+    let more: i64 = (get_u32(p, 0) & LAST_ID).to_i64()
+    if more == 0 { return false }
+    if id == 0 {
+        h.window += more
+        if h.window > WINDOW_MAX { return false }
+    } else {
+        if !was_opened(h, id) { return false }
+        let .Some(i) = find_stream(h, id) else { return true }
+        h.streams[i].window += more
+        if h.streams[i].window > WINDOW_MAX { return false }
+    }
+    h2_send_bodies(mut h, request.body, mut out)
+    true
+}
+
+/// The server wants to close. It still answers the requests up to `last`, and never looked at the rest.
+priv fn on_goaway(mut h: H2, id: u32, p: [u8], mut tally: Tally) -> bool {
+    if id != 0 || p.len() < 8 { return false }
+    let last: u32 = get_u32(p, 0) & LAST_ID
+    h.draining = true
+    let i: u64 = 0
+    while i < h.streams.len() { if h.streams[i].id > last { h2_retry(mut h, i, mut tally) } else { i += 1 } }
+    true
+}
+
+priv fn on_ping(id: u32, flags: u8, p: [u8], mut out: std.bytes.Bytes) -> bool {
+    if id != 0 || p.len() != 8 { return false }
+    if flags & ACK == 0 {
+        put_head(mut out, 8, PING, ACK, 0)
+        out.push_bytes(p)
+    }
+    true
+}
+
+// Header compression (RFC 7541)
+
+/// What the numbers 8 to 14 of the fixed table stand for.
+priv const STATUSES: [u64; 7] = [200, 204, 206, 304, 400, 404, 500]
+
+/// The status in a reply's header block, which always comes first. The rest is not looked at. That is
+/// safe only because boha's settings forbid a shared table: no block depends on the one before it.
+priv fn status_of(block: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    // The server may first confirm that its table is empty.
+    while at < block.len() && block[at] == 0x20 { at += 1 }
+    if at >= block.len() { return .None }
+    let first: u8 = block[at]
+    at += 1
+    if first >= 0x88 && first <= 0x8e { return .Some(STATUSES[(first - 0x88).to_u64()]) }
+    // Written out: its name is one of those numbers, or written out too. How it may be stored
+    // decides which bits hold the number.
+    let name: u8 = if first >= 0x80 { return .None } else if first >= 0x40 { first & 0x3f } else if first >= 0x20 { return .None } else { first & 0x0f }
+    if name == 0 {
+        if block.len() - at < 8 || block[at] != 7 || !std.bytes.eq(block[at + 1..at + 8], b":status") { return .None }
+        at += 8
+    } else if name < 8 || name > 14 {
+        return .None
+    }
+    if at >= block.len() { return .None }
+    let size: u64 = (block[at] & 0x7f).to_u64()
+    let packed: bool = block[at] >= 0x80
+    at += 1
+    if block.len() - at < size { return .None }
+    let digits: [u8] = block[at..at + size]
+    if packed { return packed_status(digits) }
+    if size != 3 || !is_digit(digits[0]) || !is_digit(digits[1]) || !is_digit(digits[2]) { return .None }
+    let status: u64 = (digits[0] - '0').to_u64() * 100 + (digits[1] - '0').to_u64() * 10 + (digits[2] - '0').to_u64()
+    if status < 100 { .None } else { .Some(status) }
+}
+
+/// Three digits in the packed code of RFC 7541, appendix B: 0 to 2 take five bits, 3 to 9 take six.
+priv fn packed_status(src: [u8]) -> Option<u64> {
+    if src.is_empty() || src.len() > 3 { return .None }
+    let bits: u64 = 0
+    for b in src { bits = bits * 256 + b.to_u64() }
+    let left: u64 = src.len() * 8
+    let status: u64 = 0
+    for _ in 0u64..3 {
+        if left < 5 { return .None }
+        let five: u64 = (bits >> (left - 5)) & 31
+        if five < 3 {
+            status = status * 10 + five
+            left -= 5
+            continue
+        }
+        if left < 6 { return .None }
+        let six: u64 = (bits >> (left - 6)) & 63
+        if six < 25 || six > 31 { return .None }
+        status = status * 10 + six - 22
+        left -= 6
+    }
+    // What is left over must be ones.
+    if left > 7 || bits & ((1u64 << left) - 1) != (1u64 << left) - 1 || status < 100 { return .None }
+    .Some(status)
+}
+
+/// Adds a length or a number to a header block. The first byte has room for it up to `most`, below
+/// the bits in `kind`.
+priv fn put_int(mut out: std.bytes.Bytes, kind: u8, most: u64, v: u64) {
+    if v < most {
+        out.push_byte(kind | v.to_u8())
+        return
+    }
+    out.push_byte(kind | most.to_u8())
+    let left: u64 = v - most
+    while left >= 128 {
+        out.push_byte((left % 128 + 128).to_u8())
+        left = left / 128
+    }
+    out.push_byte(left.to_u8())
+}
+
+/// Adds a header, written out in full and not to be stored.
+priv fn put_header(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(0)
+    put_int(mut out, 0, 127, name.len())
+    out.push_str(name)
+    put_int(mut out, 0, 127, value.len())
+    out.push_str(value)
+}
+
+/// Builds the request's header block. `fields` come in order, the ones that begin with a colon first.
+pub fn h2_request(fields: Vec<(str, str)>, body: Vec<u8>) -> H2Request {
+    let r = H2Request {}
+    // Says that boha's own table is empty, for a server that asks for that.
+    r.block.push_byte(0x20)
+    for (name, value) in fields { put_header(mut r.block, name, value) }
+    r.body.push_bytes(body.view_of())
+    r
+}
+
+/// Whether the request fits in one frame, which is all that boha sends.
+pub fn h2_fits(r: H2Request) -> bool { r.block.len() <= FRAME_MAX }
+
+/// One frame, as a server would send it.
+priv fn frame(kind: u8, flags: u8, id: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_head(mut out, payload.len(), kind, flags, id)
+    out.push_bytes(payload)
+    out.view_of().to_vec()
+}
+
+/// Three requests under way on a connection.
+priv fn three_sent(request: H2Request) -> H2 {
+    let h = H2 {}
+    for _ in 0u64..3 { h.streams.push(Stream { started: 100, expires: NEVER }) }
+    let out = std.bytes.Bytes.new()
+    h2_send(mut h, request, mut out)
+    h
+}
+
+/// Feeds `frames` in pieces of `piece` bytes, as a socket would. Answers whether the server kept to
+/// the rules, and what boha has to say back.
+priv fn feed(mut h: H2, frames: Vec<Vec<u8>>, piece: u64, request: H2Request, mut tally: Tally) -> (bool, Vec<u8>) {
+    let all: Vec<u8> = []
+    for f in frames { all.push_bytes(f.view_of()) }
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    while sent < all.len() {
+        let to: u64 = std.num.min<u64>(sent + piece, all.len())
+        rx.push_bytes(all.view_of()[sent..to])
+        sent = to
+        let used: u64 = 0
+        if !h2_feed(mut h, rx.view_of(), mut used, request, 350, mut tally, mut out) { return (false, out.view_of().to_vec()) }
+        rx.consume(used)
+    }
+    (rx.len() == 0, out.view_of().to_vec())
+}
+
+test "replies are counted however their frames are split and mixed" {
+    let request: H2Request = h2_request([(":method", "GET")], [])
+    let frames: Vec<Vec<u8>> = [
+        frame(SETTINGS, 0, 0, [0, 3, 0, 0, 0, 7]),
+        frame(HEADERS, END_HEADERS, 3, [0x88]),
+        // An interim reply, then the real one in two parts, with padding.
+        frame(HEADERS, END_HEADERS, 1, [0x08, 3, '1', '0', '3']),
+        frame(HEADERS, PADDED, 1, [2, 0x20, 0, 0]),
+        frame(CONTINUATION, END_HEADERS, 1, [0x8d]),
+        frame(DATA, 0, 3, b"hello"),
+        frame(DATA, PADDED | END_STREAM, 1, [1, 'h', 'i', 0]),
+        // A kind that nobody knows.
+        frame(200, 255, 9, b"?"),
+        frame(HEADERS, END_HEADERS | END_STREAM, 5, [0x89]),
+        // What follows the body ends the reply.
+        frame(HEADERS, END_HEADERS | END_STREAM, 3, [0, 1, 'a', 1, 'b']),
+    ]
+    for piece in 1u64..120 {
+        let h: H2 = three_sent(request)
+        let tally: Tally = tally_new()
+        let (fine, said) = feed(mut h, frames, piece, request, mut tally)
+        assert fine && h.streams.is_empty() && h.most == 7
+        assert tally.status[200] == 1 && tally.status[404] == 1 && tally.status[204] == 1 && tally.hist.count == 3
+        assert tally.bytes == 7 && tally.hist.min == 250 && tally_errors(tally) == 0
+        // The settings are confirmed, and nothing else needed an answer.
+        assert said == frame(SETTINGS, ACK, 0, [])
+    }
+}
+
+test "a status can be written in every way there is" {
+    assert status_of([0x88]) == .Some(200) && status_of([0x20, 0x8e]) == .Some(500)
+    assert status_of([0x48, 3, '4', '2', '9']) == .Some(429) && status_of([0x08, 3, '3', '0', '2']) == .Some(302)
+    // Examples from RFC 7541, appendix C.6.
+    assert status_of([0x48, 0x82, 0x64, 0x02]) == .Some(302) && status_of([0x48, 0x83, 0x64, 0x0e, 0xff]) == .Some(307)
+    assert status_of([0, 7, ':', 's', 't', 'a', 't', 'u', 's', 3, '4', '1', '8']) == .Some(418)
+    let bad: Vec<Vec<u8>> = [[], [0x20], [0x87], [0xbe], [0x48], [0x48, 3, '2'], [0x48, 3, '2', 'x', '0'], [0x48, 0x82, 0x64, 0xff], [0x48, 3, '0', '0', '9'], [0, 1, 'a', 1, 'b']]
+    for b in bad { assert status_of(b.view_of()) is .None }
+}
+
+test "a server that breaks the rules is found out" {
+    let request: H2Request = h2_request([(":method", "GET")], [])
+    let settings: Vec<u8> = frame(SETTINGS, 0, 0, [])
+    let bad: Vec<Vec<Vec<u8>>> = [
+        [std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n\r\n")],
+        [frame(HEADERS, END_HEADERS, 1, [0x88])],
+        [settings.clone(), frame(DATA, 0, 1, b"no head yet")],
+        [settings.clone(), frame(HEADERS, END_HEADERS, 7, [0x88])],
+        [settings.clone(), frame(HEADERS, END_HEADERS, 2, [0x88])],
+        [settings.clone(), frame(HEADERS, 0, 1, [0x88]), frame(PING, 0, 0, [0, 0, 0, 0, 0, 0, 0, 0])],
+        [settings.clone(), frame(HEADERS, END_HEADERS | PADDED, 1, [9, 0x88])],
+        [settings.clone(), frame(PUSH, END_HEADERS, 1, [0, 0, 0, 2])],
+        [settings.clone(), frame(WINDOW, 0, 0, [0, 0, 0, 0])],
+        [settings.clone(), frame(WINDOW, 0, 0, [127, 255, 255, 255])],
+        [settings.clone(), frame(CONTINUATION, END_HEADERS, 1, [0x88])],
+        [frame(SETTINGS, 0, 0, [0, 4, 255, 0, 0, 0])],
+    ]
+    for frames in bad {
+        let h: H2 = three_sent(request)
+        let tally: Tally = tally_new()
+        let (fine, _) = feed(mut h, frames, 1000, request, mut tally)
+        assert !fine
+    }
+}
+
+test "requests the server never looked at are sent again, but not for ever" {
+    let request: H2Request = h2_request([(":method", "GET")], [])
+    let h: H2 = three_sent(request)
+    let tally: Tally = tally_new()
+    let settings: Vec<u8> = frame(SETTINGS, 0, 0, [])
+    let (fine, _) = feed(mut h, [settings, frame(RESET, 0, 3, [0, 0, 0, 7]), frame(RESET, 0, 1, [0, 0, 0, 2]), frame(GOAWAY, 0, 0, [0, 0, 0, 1, 0, 0, 0, 0])], 1000, request, mut tally)
+    assert fine && h.draining && h.streams.is_empty() && h.again.len() == 2 && tally.closed_errors == 1
+    h.streams.push(Stream { id: 1, started: 1, expires: NEVER, tries: TRIES - 1 })
+    h2_retry(mut h, 0, mut tally)
+    assert h.again.len() == 2 && tally.closed_errors == 2
+}
+
+test "a body never goes past the room the server gives" {
+    let body: Vec<u8> = Vec.filled<u8>(100000, 'x')
+    let request: H2Request = h2_request([(":method", "POST")], body)
+    let h = H2 {}
+    h.streams.push(Stream { started: 1, expires: NEVER })
+    let out = std.bytes.Bytes.new()
+    h2_send(mut h, request, mut out)
+    assert h.streams[0].unsent == 100000 - 65535 && h.window == 0
+    let tally: Tally = tally_new()
+    // Room on the connection alone is not enough, and a smaller window leaves the stream in debt.
+    let (fine, _) = feed(mut h, [frame(SETTINGS, 0, 0, [0, 4, 0, 0, 0, 10]), frame(WINDOW, 0, 0, [0, 1, 0, 0])], 1000, request, mut tally)
+    assert fine && h.streams[0].unsent == 34465 && h.streams[0].window == 10 - 65535
+    let (fine, _) = feed(mut h, [frame(WINDOW, 0, 1, [0, 1, 0, 0])], 1000, request, mut tally)
+    assert fine && h.streams[0].unsent == 34465 - 11
+}

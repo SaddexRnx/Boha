@@ -89,7 +89,9 @@ count = int((length + HOLD) * FPS)
 for i in range(count):
     frame(i / FPS).save(f"{work}/{i:05}.png", compress_level=1)
 frames = ["ffmpeg", "-v", "error", "-y", "-framerate", str(FPS), "-i", work + "/%05d.png"]
-subprocess.run([*frames, "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", DOCS + "race.mp4"], check=True)
+subprocess.run(
+    [*frames, "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", DOCS + "race.mp4"], check=True
+)
 palette = "fps=10,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=48[p];[b][p]paletteuse=dither=none"
 subprocess.run([*frames, "-vf", palette, DOCS + "race.gif"], check=True)
 frame(length).save(DOCS + "race.jpg", quality=88)

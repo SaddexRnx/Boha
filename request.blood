@@ -37,11 +37,9 @@ priv fn is_token(text: str) -> bool {
     true
 }
 
-/// Builds the exact bytes of one request. A header the caller gives replaces the usual one.
-pub fn request_of(t: Target, method: str, headers: Vec<str>, body: Option<Vec<u8>>, one_shot: bool) -> Vec<u8> fails { Usage } {
-    if !is_token(method) || method == "CONNECT" { fail Usage { message: "not a method boha can send: $method" } }
-    let rest: str = ""
-    let given: Vec<str> = []
+/// Splits the caller's headers into names and values, and refuses any that can't be sent.
+priv fn check_headers(headers: Vec<str>) -> Vec<(str, str)> fails { Usage } {
+    let out: Vec<(str, str)> = []
     for h in headers {
         let colon: u64 = h.find(":") catch { _ => fail Usage { message: "a header needs a colon, such as 'Accept: text/html': $h" } }
         let written: str = h[0..colon].clone()
@@ -55,24 +53,58 @@ pub fn request_of(t: Target, method: str, headers: Vec<str>, body: Option<Vec<u8
         if name == "content-length" || name == "transfer-encoding" || name == "connection" {
             fail Usage { message: "boha sets $name itself" }
         }
-        rest.push("$written: $value\r\n")
-        given.push(name.clone())
+        out.push((written, value))
     }
-    let s: str = "$method ${t.path} HTTP/1.1\r\n"
+    out
+}
+
+/// The headers of one request in order: the usual ones, unless the caller gives them, the caller's,
+/// and the length of the body.
+priv fn all_headers(t: Target, method: str, headers: Vec<str>, body: Option<Vec<u8>>) -> Vec<(str, str)> fails { Usage } {
+    if !is_token(method) || method == "CONNECT" { fail Usage { message: "not a method boha can send: $method" } }
+    let given: Vec<(str, str)> = check_headers(headers)?
+    let out: Vec<(str, str)> = []
     for (name, value) in [("Host", t.shown.clone()), ("Accept", "*/*"), ("User-Agent", "boha/$VERSION")] {
-        if !given.contains(std.text.ascii_lower_str(name)) { s.push("$name: $value\r\n") }
+        let replaced: bool = false
+        for (written, _) in given { if std.text.ascii_lower_str(written) == std.text.ascii_lower_str(name) { replaced = true } }
+        if !replaced { out.push((name.clone(), value.clone())) }
     }
-    s.push(rest)
-    if one_shot { s.push("Connection: close\r\n") }
+    for (written, value) in given { out.push((written.clone(), value.clone())) }
     if body is .Some(b) {
-        s.push("Content-Length: ${b.len()}\r\n")
+        out.push(("Content-Length", "${b.len()}"))
     } else if method == "POST" || method == "PUT" || method == "PATCH" {
-        s.push("Content-Length: 0\r\n")
+        out.push(("Content-Length", "0"))
     }
+    out
+}
+
+/// Builds the exact bytes of one HTTP/1.1 request.
+pub fn request_of(t: Target, method: str, headers: Vec<str>, body: Option<Vec<u8>>, one_shot: bool) -> Vec<u8> fails { Usage } {
+    let s: str = "$method ${t.path} HTTP/1.1\r\n"
+    for (name, value) in all_headers(t, method, headers, body)? { s.push("$name: $value\r\n") }
+    if one_shot { s.push("Connection: close\r\n") }
     s.push("\r\n")
     let raw: Vec<u8> = std.bytes.of_str(s)
     if body is .Some(b) { raw.push_bytes(b.view_of()) }
     raw
+}
+
+/// The same request for HTTP/2, which has the host among the first fields and names in small letters.
+pub fn h2_request_of(t: Target, method: str, headers: Vec<str>, body: Option<Vec<u8>>) -> H2Request fails { Usage } {
+    let host: str = t.shown.clone()
+    let rest: Vec<(str, str)> = []
+    for (written, value) in all_headers(t, method, headers, body)? {
+        let name: str = std.text.ascii_lower_str(written).clone()
+        // These steer an HTTP/1.1 connection. A server must refuse them here.
+        if name == "keep-alive" || name == "upgrade" || name == "proxy-connection" { fail Usage { message: "HTTP/2 has no $name header" } }
+        if name == "te" && value != "trailers" { fail Usage { message: "with HTTP/2, te can only be trailers" } }
+        if name == "host" { host = value.clone() } else { rest.push((name, value.clone())) }
+    }
+    let fields: Vec<(str, str)> = [(":method", method.clone()), (":scheme", if t.secure { "https" } else { "http" }), (":authority", host), (":path", t.path.clone())]
+    for (name, value) in rest { fields.push((name.clone(), value.clone())) }
+    let r: H2Request = h2_request(fields, body ?? [])
+    if !h2_fits(r) { fail Usage { message: "these headers are too long for HTTP/2" } }
+    r
 }
 
 /// What to ask for, before it becomes bytes.
@@ -118,9 +150,9 @@ test "addresses become targets" {
 }
 
 test "requests carry the method, headers and body asked for" {
-    assert sent_for("http://a.test/x", "GET", [], .None)? == "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nUser-Agent: boha/0.1.0\r\n\r\n"
+    assert sent_for("http://a.test/x", "GET", [], .None)? == "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nUser-Agent: boha/0.2.0\r\n\r\n"
     let post: str = sent_for("http://a.test/x", "POST", ["host:  b.test ", "X-Two: 2:3", "ACCEPT: text/html"], .Some("hi"))?
-    assert post == "POST /x HTTP/1.1\r\nUser-Agent: boha/0.1.0\r\nhost: b.test\r\nX-Two: 2:3\r\nACCEPT: text/html\r\nContent-Length: 2\r\n\r\nhi"
+    assert post == "POST /x HTTP/1.1\r\nUser-Agent: boha/0.2.0\r\nhost: b.test\r\nX-Two: 2:3\r\nACCEPT: text/html\r\nContent-Length: 2\r\n\r\nhi"
     for bad in ["no colon", ": empty", "a b: c", "x: 1\r\ny: 2", "Content-Length: 9"] {
         assert (try sent_for("http://a.test/", "GET", [bad.clone()], .None)) is .Err
     }

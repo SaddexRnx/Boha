@@ -49,13 +49,38 @@ Requests per second, higher is better. Every number comes from a file in [`bench
 | hey | 47,366 | 43,593 | 46,253 | 92.5 MB |
 | k6 1.4.0 | 28,957 | 24,173 | 27,744 | 95.8 MB |
 
-Medians of 5 rounds of 5 seconds, with 50 connections. Memory is from the first test. k6 runs test scripts, so it
+Medians of 5 rounds of 5 seconds, with 50 connections, over HTTP/1.1. Memory is from the first test. k6 runs test scripts, so it
 does more work for each request.
+
+### With HTTP/2
+
+New in version 0.2.0. The same kind of test over HTTPS, with one request at a time on each connection, because three
+of these tools can't do more:
+
+| Tool | HTTPS and HTTP/2, 2-byte page | Memory |
+|---|---:|---:|
+| **boha** | **217,299** | **4.9 MB** |
+| h2load 1.59.0 | 123,110 | 39.5 MB |
+| oha 1.17.0 | 101,694 | 166.9 MB |
+| hey | 48,963 | 97.2 MB |
+| bombardier 1.2.6 | 45,698 | 57.1 MB |
+| k6 1.4.0 | 27,259 | 95.5 MB |
+
+Sending several requests at once is what HTTP/2 is for, and there h2load, written in C++, catches up:
+
+| Requests at once on each connection | Rival | boha | Rival's speed | Rounds boha won |
+|---|---|---:|---:|---:|
+| 1 | h2load | **215,483** | 122,889 | 15 of 15 |
+| 10 | h2load | 300,239 | 276,971 | 11 of 15 |
+| 50 | h2load | 340,792 | 331,693 | 11 of 15 |
+| 10 | oha | **249,542** | 161,715 | 15 of 15 |
+
+boha's lead at 10 and 50 is small enough to be luck, so call those a tie.
 
 ### Head-to-head rounds
 
-The two run in turns, and who goes first swaps every round. Each set of rounds was run once with the final
-program, and nothing was left out.
+Over HTTP/1.1. The two run in turns, and who goes first swaps every round. Each set of rounds was run once with
+version 0.1.0, and nothing was left out. Version 0.2.0 is just as fast: against 0.1.0 it won 14 of 30 rounds.
 
 | Test | Rival | boha | Rival's speed | Difference | Rounds boha won |
 |---|---|---:|---:|---:|---:|
@@ -150,6 +175,8 @@ misbehave on purpose.
 - When a server froze for a second, `--latency-correction` showed the stall just as oha does.
 - Untrusted and wrong-name certificates are refused, even when a server swaps one in after 300 good connections.
 - 135,000 broken, random or endless replies caused no crash, no lost count and no memory error.
+- For HTTP/2, a strict and independent library ([h2](https://pypi.org/project/h2/)) checked every frame boha sent and
+  found no mistake. Another 60,000 broken HTTP/2 replies did no harm, and nginx, Go and Node servers all work.
 - Builds that check every memory access, and every access shared between threads, found nothing wrong.
 - The changed `tls` package passes Blood's own 564 TLS tests and all 484
   [Wycheproof](https://github.com/C2SP/wycheproof) P-256 cases, a collection built to break signature checkers.
@@ -166,6 +193,7 @@ blood build boha.main -o boha
 ./boha -n 10000 -c 50 https://localhost:3000/                      # 10,000 requests
 ./boha -z 30s -q 500 --latency-correction http://localhost:3000/   # 500 a second for 30 seconds
 ./boha -m POST -T application/json -d '{"a":1}' -H 'X-Key: abc' http://localhost:3000/
+./boha -z 10s --http2 -p 10 https://localhost:3000/                # HTTP/2, 10 at once on each connection
 ./boha -z 10s -t 2s --output-format json http://localhost:3000/    # JSON, 2-second timeout
 ```
 
@@ -184,6 +212,8 @@ blood build boha.main -o boha
 | `-d`, `-D` | Body as text, or from a file | none |
 | `-T` | Content-Type | none |
 | `--cacert` | Extra trusted certificates (PEM file) | none |
+| `--http2` | Use HTTP/2 | off |
+| `-p` | With `--http2`, requests at once on each connection | 1 |
 | `--disable-keepalive` | New connection for every request | off |
 | `-r` | Follow up to this many redirects first, then test the page they lead to | 0 |
 | `--no-tui` | No live charts, only the results at the end | off |
@@ -201,7 +231,7 @@ expert has checked it.
 | Not there yet | What it means for you |
 |---|---|
 | Older HTTPS (TLS 1.2) | Sites without the newer TLS 1.3 can't be tested |
-| HTTP/2 and HTTP/3 | Sites are tested over HTTP/1.1, which nearly all of them accept |
+| HTTP/3 | Sites are tested over HTTP/1.1 or HTTP/2, and nearly all of them accept both |
 | Bursts | You can set a steady rate, but not waves of traffic |
 | Skipping certificate checks | For your own test server, pass its certificate with `--cacert` |
 | Reusing HTTPS sessions | Every new connection does the full handshake, like a first-time visitor |
@@ -222,7 +252,8 @@ also counts failed ones. boha's JSON has oha's main sections, not all of them.
 | `worker.blood` | One thread and the loop that keeps its connections busy |
 | `conn.blood` | One connection, from dialling to the end of the reply |
 | `cpu.blood` | Keeping connections on the CPU that serves them |
-| `wire.blood` | Reading HTTP replies |
+| `wire.blood` | Reading HTTP/1.1 replies |
+| `h2.blood` | HTTP/2 |
 | `secure.blood` | HTTPS |
 | `hist.blood` | The fixed table of response times |
 | `live.blood`, `report.blood` | The live screen, and the results |
@@ -245,6 +276,7 @@ python3 details.py                                   # memory, response times an
 python3 attack.py 20000                              # broken and hostile servers
 python3 check_options.py                             # timed runs, rates, timeouts and frozen servers
 python3 check_https.py                               # HTTPS, headers and uploads
+python3 check_http2.py                               # HTTP/2, with a strict library and hostile servers
 python3 check_swap.py                                # certificates swapped mid-run
 python3 record.py && python3 film.py                 # the race video
 python3 online.py https://your-own-site.example/     # 10,000 visits over the internet

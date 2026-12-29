@@ -1,6 +1,7 @@
 """Races every load tester on the same address, one at a time.
 
     python3 race.py ROUNDS URL...
+    python3 race.py --http2 ROUNDS URL...
 
 The order changes each round, so no tool always runs first. Prints the median of the rounds.
 """
@@ -8,19 +9,23 @@ The order changes each round, so no tool always runs first. Prints the median of
 import statistics
 import sys
 
-from tools import TOOLS, run
+from tools import HTTP2_TOOLS, TOOLS, run
 
-rounds, urls = int(sys.argv[1]), sys.argv[2:]
+http2 = sys.argv[1] == "--http2"
+if http2:
+    TOOLS = HTTP2_TOOLS
+rounds, *urls = sys.argv[2 if http2 else 1 :]
+rounds = int(rounds)
 for url in urls:
     speeds = {tool: [] for tool in TOOLS}
     memory = {tool: [] for tool in TOOLS}
     for i in range(rounds):
         turn = i % len(TOOLS)
         for tool in TOOLS[turn:] + TOOLS[:turn]:
-            speed, mb = run(tool, url)
+            speed, mb = run(tool, url, parallel=1 if http2 else 0)
             speeds[tool].append(speed)
             memory[tool].append(mb)
-    print(f"{url}, {rounds} rounds of 5 s, 50 connections")
+    print(f"{url}, {rounds} rounds of 5 s, 50 connections{', HTTP/2' if http2 else ''}")
     for tool in sorted(TOOLS, key=lambda t: -statistics.median(speeds[t])):
         s = speeds[tool]
         print(

@@ -257,11 +257,12 @@ priv fn served_by_several(w: Worker) -> bool needs { Kernel } {
 }
 
 /// The other thread that stays on `cpu`, if thread `me` can spare a connection for it. The load
-/// stays roughly even: a thread low on connections gives only to one that has no more than it.
+/// stays roughly even: a thread low on connections gives only to one that has no more than it, and
+/// never its last.
 priv fn thread_on(x: Exchange, me: u64, cpu: Option<u64>) -> Option<u64> {
     let .Some(c) = cpu else { return .None }
     for t in 0..x.cpus.len() {
-        if t != me && x.cpus[t] == c && (x.held[me] > x.least || x.held[me] >= x.held[t]) { return .Some(t) }
+        if t != me && x.cpus[t] == c && x.held[me] > 1 && (x.held[me] > x.least || x.held[me] >= x.held[t]) { return .Some(t) }
     }
     .None
 }
@@ -277,7 +278,10 @@ priv fn thread_short(x: Exchange, me: u64) -> Option<u64> {
 priv fn hand_over(me: u64, to: u64, slot: u64, mut w: Worker, exchange: std.sync.Mutex<Exchange>) -> bool
     needs { std.sys.Net, std.sys.Poll }
 {
-    if w.conns[slot].stale || w.conns[slot].wire.len() > 0 { return false }
+    // Requests to send again need a connection here.
+    if !w.desk.again.is_empty() { return false }
+    let c = w.conns[slot]
+    if c.stale || c.busy || c.wire.len() > 0 || c.rx.len() > 0 || c.out.len() > 0 { return false }
     // The slot stays behind with an unconnected socket, for the next connection to arrive.
     let spare: std.os.Fd = match (try std.sys.Net.socket(w.family, .Stream)) {
         .Ok(fd) => fd
@@ -322,6 +326,8 @@ test "connections go where they belong, and the load stays even" {
     x.held = [6, 44]
     assert thread_on(x, 0, .Some(7)) is .None && thread_on(x, 1, .Some(4)) == .Some(0)
     assert thread_short(x, 1) == .Some(0) && thread_short(x, 0) is .None
+    x.held = [1, 1]
+    assert thread_on(x, 0, .Some(7)) is .None
     provide { std.sys.Net.Live } { exchange_close(move x) }
 }
 
