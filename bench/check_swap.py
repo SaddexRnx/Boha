@@ -6,6 +6,7 @@ import sys
 import socket
 import threading
 import subprocess
+import itertools
 import json
 import re
 
@@ -16,8 +17,9 @@ B = os.environ.get("BOHA", "../boha-linux-x64")
 failed = []
 
 
-def ctx(c, k):
+def ctx(c, k, version):
     x = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    x.minimum_version = x.maximum_version = version
     x.load_cert_chain(c, k)
     return x
 
@@ -48,13 +50,15 @@ def make(name, san, ca=True):
 make("s_wrong", "DNS:other.test")
 make("s_self", "DNS:localhost", False)
 make("s_new", "DNS:localhost")
-good = ctx(D + "good.pem", D + "good.key")
-for label, c, ok in (
+CASES = (
     ("same name, new key, trusted", "s_new", True),
     ("wrong name", "s_wrong", False),
     ("self-signed", "s_self", False),
-):
-    swapped = ctx(D + c + ".pem", D + c + ".key")
+)
+for version, (label, c, ok) in itertools.product((ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2), CASES):
+    label = f"{version.name}, {label}"
+    good = ctx(D + "good.pem", D + "good.key", version)
+    swapped = ctx(D + c + ".pem", D + c + ".key", version)
     s = socket.create_server(("127.0.0.1", 0), backlog=500)
     n = [0]
 
@@ -71,7 +75,8 @@ for label, c, ok in (
             n[0] += 1
             i = n[0]
             try:
-                w = (good if i <= 300 else swapped).wrap_socket(r, server_side=True)
+                # Connection 1 is boha asking for the TLS version, so 2 to 301 carry the 300 good requests.
+                w = (good if i <= 301 else swapped).wrap_socket(r, server_side=True)
                 w.recv(4096)
                 w.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 w.close()

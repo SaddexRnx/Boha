@@ -99,7 +99,8 @@ def server(act, tls):
             c.settimeout(5)
             if tls == "yes":
                 c = x.wrap_socket(c, server_side=True)
-            c.recv(4096)
+            if tls != "own":
+                c.recv(4096)
             act(c)
         except (OSError, ssl.SSLError):
             pass
@@ -123,6 +124,47 @@ def junk_tls(c):
         R.choice((b"\x16\x03\x03", b"\x15\x03\x03", b"\x17\x03\x03", b"\x14\x03\x03", b""))
         + bytes(R.randrange(256) for _ in range(R.randint(0, 400)))
     )
+
+
+def damaged_tls12():
+    """A real TLS 1.2 server behind a line that now and then changes, drops or repeats bytes."""
+    x = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    x.load_cert_chain(CA + "good.pem", CA + "good.key")
+    x.maximum_version = ssl.TLSVersion.TLSv1_2
+
+    def act(c):
+        inside, outside = ssl.MemoryBIO(), ssl.MemoryBIO()
+        t = x.wrap_bio(inside, outside, server_side=True)
+        shaken = False
+        while True:
+            try:
+                if shaken:
+                    t.read(4096)
+                    t.write(b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\n" + b"x" * 300)
+                else:
+                    t.do_handshake()
+                    shaken = True
+            except ssl.SSLWantReadError:
+                pass
+            b = bytearray(outside.read())
+            if b and R.random() < 0.3:
+                at = R.randrange(len(b))
+                how = R.randrange(3)
+                if how == 0:
+                    b[at] ^= 1 << R.randrange(8)
+                elif how == 1:
+                    del b[at : at + R.randint(1, 40)]
+                else:
+                    b[at:at] = b[at : at + R.randint(1, 40)]
+            if b:
+                c.sendall(b)
+            if not outside.pending and not inside.pending:
+                got = c.recv(65536)
+                if not got:
+                    return
+                inside.write(got)
+
+    return act
 
 
 def go(name, act, tls, n, *x):
@@ -174,6 +216,7 @@ r = [
     go("random broken replies", lambda c: c.sendall(broken()), "", N, "-t", "3s"),
     go("random broken replies, HTTPS", lambda c: c.sendall(broken()), "yes", N // 10, "-t", "3s"),
     go("junk instead of HTTPS", junk_tls, "raw", N // 4, "-t", "3s"),
+    go("damaged TLS 1.2", damaged_tls12(), "own", N // 4, "-t", "1s"),
     go("endless headers", flood_head, "", 40, "-t", "3s"),
     go("endless 100 Continue", flood_1xx, "", 40, "-t", "3s"),
     go("endless chunk size", flood_chunk, "", 40, "-t", "3s"),

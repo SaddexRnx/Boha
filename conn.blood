@@ -8,6 +8,10 @@ priv const OUT_MAX: u64 = 268435456
 /// How to speak TLS to the server.
 pub struct Secure {
     pub name: tls.ServerName
+    /// The same name as text.
+    pub host: str
+    /// Whether to offer TLS 1.2 besides 1.3.
+    pub both: bool
     pub roots: std.sync.Shared<tls.TrustStore>
 }
 
@@ -50,8 +54,10 @@ priv struct Desk {
     priv poller: std.sys.Poller
     /// The exact bytes of one request.
     priv request: std.bytes.Bytes
-    /// Set for https.
+    /// Set for https when TLS 1.3 alone will do.
     priv client: Option<tls.Client>
+    /// Holds one client for https when TLS 1.2 is offered as well.
+    priv both: Vec<tls12.Client>
     /// The same request for HTTP/2, and how many may be under way on one connection. 0 for HTTP/1.1.
     priv h2: H2Request
     priv parallel: u64
@@ -162,7 +168,7 @@ priv fn send_frames(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys
     if conn.link is .Plain { conn.out.push_bytes(desk.frames.view_of()) }
     let sealed = try link_seal(mut conn.link, desk.frames.view_of(), mut conn.out)
     desk.frames.clear()
-    if sealed is .Err(err) { on_tls_error(err, mut conn, mut desk) } else { flush(mut conn, mut desk) }
+    if sealed is .Err(fault) { on_tls_error(fault, mut conn, mut desk) } else { flush(mut conn, mut desk) }
 }
 
 /// Sends the request on a ready connection, encrypting it first under TLS.
@@ -174,8 +180,8 @@ priv fn send_request(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sy
         send_frames(mut conn, mut desk)
         return
     }
-    if (try link_seal(mut conn.link, desk.request.view_of(), mut conn.out)) is .Err(err) {
-        on_tls_error(err, mut conn, mut desk)
+    if (try link_seal(mut conn.link, desk.request.view_of(), mut conn.out)) is .Err(fault) {
+        on_tls_error(fault, mut conn, mut desk)
         return
     }
     flush(mut conn, mut desk)
@@ -183,12 +189,12 @@ priv fn send_request(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sy
 
 // TLS
 
-priv fn on_tls_error(err: tls.Error, mut conn: Conn, mut desk: Desk) needs { std.sys.Net } {
+priv fn on_tls_error(fault: TlsFault, mut conn: Conn, mut desk: Desk) needs { std.sys.Net } {
     // `out` may hold the alert that tells the server why. Send only that: a failed handshake
     // leaves no link, and the request itself must never go out unencrypted.
     let _ = send_bytes(conn.fd, conn.out, mut conn.sent)
     conn.out.clear()
-    lose_to_tls(tls_text(err), mut conn, mut desk)
+    lose_to_tls(fault.note, mut conn, mut desk)
 }
 
 priv fn lose_to_tls(note: str, mut conn: Conn, mut desk: Desk) {
@@ -197,7 +203,7 @@ priv fn lose_to_tls(note: str, mut conn: Conn, mut desk: Desk) {
     if lost > 0 && desk.tally.tls_note.is_empty() { desk.tally.tls_note = note.clone() }
 }
 
-priv fn start_tls(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn start_tls(plan: Plan, mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let seed: [u8; 32] = [0; 32]
     match (try std.sys.Random.bytes(32)) {
         .Ok(raw) => { for i in 0u64..32 { seed[i] = raw[i] } }
@@ -210,18 +216,22 @@ priv fn start_tls(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.P
     if desk.client is .Some(client) {
         link_end(std.mem.replace<Link>(mut conn.link, .Shaking { hs: client.handshake(seed, std.sys.Clock.wall()) }))
     }
+    if !desk.both.is_empty() && plan.secure is .Some(secure) {
+        let link: Link = link_both(mut desk.both[0], secure.host, alpn_of(plan), seed, std.sys.Clock.wall(), mut conn.out)
+        link_end(std.mem.replace<Link>(mut conn.link, move link))
+    }
     step_tls(mut conn, mut desk)
 }
 
 /// Moves the handshake on, and sends the request as soon as it is done.
 priv fn step_tls(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll } {
-    match (try link_shake(mut conn.link, mut conn.wire, mut conn.out)) {
-        .Err(err) => on_tls_error(err, mut conn, mut desk)
+    match (try link_shake(mut conn.link, mut desk.both, mut conn.wire, mut conn.rx, mut conn.out)) {
+        .Err(fault) => on_tls_error(fault, mut conn, mut desk)
         .Ok(chosen) => {
-            if !(conn.link is .Open { .. }) {
+            if !link_ready(conn.link) {
                 flush(mut conn, mut desk)
             } else if desk.parallel > 0 && chosen != .Some("h2") {
-                lose_to_tls("server does not support HTTP/2", mut conn, mut desk)
+                lose_to_tls(NOTE_HTTP2, mut conn, mut desk)
             } else {
                 send_request(mut conn, mut desk)
             }
@@ -305,7 +315,7 @@ priv fn dial(plan: Plan, mut conn: Conn, mut desk: Desk)
     if conn.connecting {
         conn.expires = std.num.min<u64>(conn.expires, add_time(conn.began, plan.connect_timeout_ns))
     } else {
-        on_connected(mut conn, mut desk)
+        on_connected(plan, mut conn, mut desk)
     }
 }
 
@@ -316,14 +326,14 @@ priv fn on_dialled(plan: Plan, mut conn: Conn, mut desk: Desk)
     conn.connecting = false
     conn.expires = add_time(conn.began, plan.timeout_ns)
     if (try std.sys.Net.connect_finish(conn.fd)) is .Ok && listen_for(conn, std.sys.Interest.of(.Readable), mut desk) {
-        on_connected(mut conn, mut desk)
+        on_connected(plan, mut conn, mut desk)
     } else {
         desk.tally.connect_errors += give_up(mut conn)
     }
 }
 
-priv fn on_connected(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if desk.client is .Some { start_tls(mut conn, mut desk) } else { send_request(mut conn, mut desk) }
+priv fn on_connected(plan: Plan, mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if plan.secure is .Some { start_tls(plan, mut conn, mut desk) } else { send_request(mut conn, mut desk) }
 }
 
 // Reading the reply
@@ -410,35 +420,46 @@ priv fn read_some(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.P
     }
 }
 
+/// Uses what was decrypted into `conn.rx`. False if the connection is finished with.
+priv fn read_opened(mut conn: Conn, mut desk: Desk) -> bool needs { std.sys.Clock } {
+    let worn: bool = link_worn(conn.link)
+    if desk.parallel > 0 {
+        // Takes no new requests, and is replaced once those under way are over.
+        if worn { conn.h2.draining = true }
+        read_frames(mut conn, mut desk)
+        return !conn.stale
+    }
+    if conn.busy {
+        read_reply(mut conn, mut desk.tally)
+    } else if conn.rx.len() > 0 {
+        // A reply to nothing, or more than was promised.
+        conn.stale = true
+    }
+    if !conn.busy {
+        conn.rx.clear()
+        if worn { conn.stale = true }
+    }
+    !conn.stale
+}
+
 priv fn read_encrypted(mut conn: Conn, mut desk: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if conn.link is .Shaking { .. } {
+    if !link_ready(conn.link) {
         step_tls(mut conn, mut desk)
         if !conn.busy { return }
+        // The server's first words can come right behind its handshake.
+        if conn.rx.len() > 0 && !read_opened(mut conn, mut desk) { return }
     }
     loop {
-        match (try link_open(mut conn.link, mut conn.wire, mut conn.rx, mut conn.out)) {
+        match (try link_open(mut conn.link, mut desk.both, mut conn.wire, mut conn.rx, mut conn.out)) {
             .Ok(.NeedMore) => break
             .Ok(.Handled) => ()
-            .Ok(.Data) if desk.parallel > 0 => {
-                read_frames(mut conn, mut desk)
-                if conn.stale { return }
-            }
-            .Ok(.Data) => {
-                if conn.busy {
-                    read_reply(mut conn, mut desk.tally)
-                } else if conn.rx.len() > 0 {
-                    // A reply to nothing, or more than was promised.
-                    conn.stale = true
-                }
-                if !conn.busy { conn.rx.clear() }
-                if conn.stale { return }
-            }
+            .Ok(.Data) => { if !read_opened(mut conn, mut desk) { return } }
             .Ok(.PeerClosed) => {
                 on_end(true, mut conn, mut desk.tally)
                 return
             }
-            .Err(err) => {
-                on_tls_error(err, mut conn, mut desk)
+            .Err(fault) => {
+                on_tls_error(fault, mut conn, mut desk)
                 return
             }
         }

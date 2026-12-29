@@ -1,0 +1,16 @@
+  round  1: boha   129,340   wrk    86,989   boha
+  round  2: boha   121,164   wrk    94,584   boha
+  round  3: boha   134,452   wrk   123,198   boha
+  round  4: boha   128,733   wrk    80,792   boha
+  round  5: boha   130,391   wrk    98,963   boha
+  round  6: boha   118,585   wrk    78,488   boha
+  round  7: boha   143,094   wrk    95,242   boha
+  round  8: boha   125,380   wrk    93,867   boha
+  round  9: boha   135,736   wrk    67,798   boha
+  round 10: boha   102,452   wrk    73,628   boha
+  round 11: boha   101,338   wrk    73,977   boha
+  round 12: boha   117,628   wrk    82,334   boha
+  round 13: boha   133,874   wrk   103,990   boha
+  round 14: boha   128,289   wrk    98,173   boha
+  round 15: boha   135,904   wrk    90,976   boha
+https://127.0.0.1:9643/10k, 50 connections: boha 128,733, wrk 90,976 (+42%). boha won 15 of 15, luck 6.1e-05

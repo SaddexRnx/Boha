@@ -63,8 +63,13 @@ priv fn worker_new(plan: Plan, share: u64, move poller: std.sys.Poller) -> Worke
     let request = std.bytes.Bytes.with_capacity(plan.request.len())
     request.push_bytes(plan.request.view_of())
     let client: Option<tls.Client> = match plan.secure {
-        .Some(s) => .Some(tls.Client.from_shared(s.name.clone(), s.roots.share(), [if plan.parallel > 0 { "h2" } else { "http/1.1" }], []))
-        .None => .None
+        .Some(s) if !s.both => .Some(tls.Client.from_shared(s.name.clone(), s.roots.share(), [alpn_of(plan)], []))
+        _ => .None
+    }
+    let both: Vec<tls12.Client> = Vec.new()
+    if plan.secure is .Some(s) && s.both {
+        // Every connection shakes hands in full, as with TLS 1.3.
+        both.push(tls12.Client.new(s.roots.with(|roots| roots.clone()), tls12.Options { resume: false }))
     }
     let family: std.sys.IpFamily = plan.addr.family()
     // Room for every connection of the run, because connections can move between threads.
@@ -78,7 +83,7 @@ priv fn worker_new(plan: Plan, share: u64, move poller: std.sys.Poller) -> Worke
         conns[slot].listed = true
         ring_push(mut idle, slot)
     }
-    Worker { desk: Desk { poller: move poller, request, client: move client, h2: plan.h2.clone(), parallel: plan.parallel }, family, conns: move conns, idle }
+    Worker { desk: Desk { poller: move poller, request, client: move client, both: move both, h2: plan.h2.clone(), parallel: plan.parallel }, family, conns: move conns, idle }
 }
 
 /// Closes everything and gives back what was counted.

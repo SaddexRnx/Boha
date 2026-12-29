@@ -1,7 +1,10 @@
 Package {
     name: "boha"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "boha.main"
     ffi: Ffi { symbols: ["sched_yield", "sched_getaffinity", "sched_setaffinity", "getsockopt"] }
-    deps: [Dep { name: "tls", source: .Path { path: "vendor/tls" }, caps: [.Fs] }]
+    deps: [
+        Dep { name: "tls", source: .Path { path: "vendor/tls" }, caps: [.Fs] }
+        Dep { name: "tls12", source: .Path { path: "vendor/tls12" }, caps: [.Fs] }
+    ]
 }

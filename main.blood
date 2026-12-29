@@ -2,7 +2,7 @@
 namespace boha
 
 /// Keep in step with `package.blood`.
-priv const VERSION: str = "0.2.0"
+priv const VERSION: str = "0.3.0"
 
 @derive(cli.Command)
 @cli.Command(name: "boha")
@@ -80,17 +80,22 @@ pub fn span_of(text: str) -> u64 fails { Usage } {
 }
 
 /// Everything about a run that the address decides: whom to dial, and the bytes to send.
-priv fn plan_for(ask: Ask, o: Options) -> Plan needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots } fails { Usage } {
+/// `http2` is whether the run will use HTTP/2.
+priv fn plan_for(ask: Ask, o: Options, http2: bool) -> Plan
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
+    fails { Usage }
+{
     let target: Target = target_of(ask.url)?
     let request: Vec<u8> = request_of(target, ask.method, ask.headers, ask.body, o.disable_keepalive)?
     let hosts: Vec<str> = std.sys.Dns.resolve(target.host) catch { _ => fail Usage { message: "could not find the host ${target.host}" } }
     let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(hosts, target.port) catch { _ => fail Usage { message: "could not read the address of ${target.host}" } }
     if addrs.is_empty() { fail Usage { message: "no address for ${target.host}" } }
     let addr: std.sys.SocketAddr = answering(addrs)
-    let h2: H2Request = if o.http2 { h2_request_of(target, ask.method, ask.headers, ask.body)? } else { H2Request {} }
+    let h2: H2Request = if http2 { h2_request_of(target, ask.method, ask.headers, ask.body)? } else { H2Request {} }
     let secure: Option<Secure> = if target.secure {
         let name: tls.ServerName = tls.ServerName.parse(target.host) catch { _ => fail Usage { message: "not a name a certificate can have: ${target.host}" } }
-        .Some(Secure { name, roots: std.sync.Shared.new<tls.TrustStore>(trust(o.cacert)?) })
+        let both: bool = offers_only_12(addr, target.host, if http2 { "h2" } else { "http/1.1" }, span_of(o.connect_timeout)?)
+        .Some(Secure { name, host: target.host.clone(), both, roots: std.sync.Shared.new<tls.TrustStore>(trust(o.cacert)?) })
     } else {
         .None
     }
@@ -158,7 +163,7 @@ priv fn go(o: Options) -> u8
     // Redirects are looked up with HTTP/1.1, which nearly every server speaks as well.
     let hops: u64 = 0
     while hops < o.redirect {
-        let probe: Plan = plan_for(ask, o)?
+        let probe: Plan = plan_for(ask, o, false)?
         probe.requests = 1
         probe.conns = 1
         probe.threads = 1
@@ -172,7 +177,7 @@ priv fn go(o: Options) -> u8
         hops += 1
     }
     if hops > 0 { std.sys.Stdio.eprintln("boha: followed $hops redirect${if hops == 1 { "" } else { "s" }} to ${ask.url}") }
-    let plan: Plan = plan_for(ask, o)?
+    let plan: Plan = plan_for(ask, o, o.http2)?
     plan.requests = if duration_ns == NEVER { o.requests } else { NEVER - 1 }
     plan.conns = o.connections
     plan.threads = if o.worker_threads == 0 { std.tasks.Tasks.width() } else { o.worker_threads }

@@ -77,10 +77,32 @@ Sending several requests at once is what HTTP/2 is for, and there h2load, writte
 
 boha's lead at 10 and 50 is small enough to be luck, so call those a tie.
 
+### With older HTTPS (TLS 1.2)
+
+New in version 0.3.0. Many sites still use TLS 1.2, and boha now picks the right version by itself. The same test
+against a server that speaks nothing newer:
+
+| Tool | TLS 1.2, 2-byte page | Memory |
+|---|---:|---:|
+| **boha** | **246,753** | **5.7 MB** |
+| wrk 4.1.0 | 174,074 | 11.8 MB |
+| bombardier 1.2.6 | 157,018 | 14.9 MB |
+| oha 1.17.0 | 128,165 | 201.0 MB |
+| ab 2.3 | 119,025 | 47.1 MB |
+| hey | 38,858 | 89.0 MB |
+| k6 1.4.0 | 24,962 | 85.7 MB |
+
+| Test | Rival | boha | Rival's speed | Difference | Rounds boha won |
+|---|---|---:|---:|---:|---:|
+| TLS 1.2, 2-byte page | wrk | **222,654** | 169,262 | +32% | 15 of 15 |
+| TLS 1.2, 10 KB page | wrk | **128,733** | 90,976 | +42% | 15 of 15 |
+| TLS 1.2, 2-byte page | oha | **231,570** | 135,226 | +71% | 15 of 15 |
+
 ### Head-to-head rounds
 
 Over HTTP/1.1. The two run in turns, and who goes first swaps every round. Each set of rounds was run once with
-version 0.1.0, and nothing was left out. Version 0.2.0 is just as fast: against 0.1.0 it won 14 of 30 rounds.
+version 0.1.0, and nothing was left out. Later versions are just as fast: 0.2.0 won 14 of 30 rounds
+against 0.1.0, and 0.3.0 won 17 of 30 against 0.2.0.
 
 | Test | Rival | boha | Rival's speed | Difference | Rounds boha won |
 |---|---|---:|---:|---:|---:|
@@ -174,6 +196,10 @@ misbehave on purpose.
 - 5 MB uploads arrived intact over HTTP and HTTPS.
 - When a server froze for a second, `--latency-correction` showed the stall just as oha does.
 - Untrusted and wrong-name certificates are refused, even when a server swaps one in after 300 good connections.
+- TLS 1.2 works with all eight ciphers boha offers for it, and with RSA and elliptic-curve certificates, against
+  OpenSSL. Ciphers that are no longer safe, and TLS 1.1, are refused.
+- If someone in between fakes a "no TLS 1.3" answer, a server that has TLS 1.3 still gets TLS 1.3.
+- 5,000 requests over TLS 1.2 lines that change, drop or repeat bytes on the way did no harm.
 - 135,000 broken, random or endless replies caused no crash, no lost count and no memory error.
 - For HTTP/2, a strict and independent library ([h2](https://pypi.org/project/h2/)) checked every frame boha sent and
   found no mistake. Another 60,000 broken HTTP/2 replies did no harm, and nginx, Go and Node servers all work.
@@ -224,20 +250,24 @@ blood build boha.main -o boha
 
 ## Good to know before you use it
 
-**Safety first:** use fake data. Don't send real passwords or keys through boha. Its HTTPS code comes from Blood,
-which is still experimental, and we changed parts of it. It passes the tests above, but no independent security
-expert has checked it.
+**Safety first:** use fake data. Don't send real passwords or keys through boha. Its HTTPS code comes from Blood
+and, for TLS 1.2, from [blood-browser](https://github.com/context-dot-dev/blood-browser). Both are still
+experimental, and we changed parts of them. They pass the tests above, but no independent security expert has checked
+them.
 
 | Not there yet | What it means for you |
 |---|---|
-| Older HTTPS (TLS 1.2) | Sites without the newer TLS 1.3 can't be tested |
 | HTTP/3 | Sites are tested over HTTP/1.1 or HTTP/2, and nearly all of them accept both |
 | Bursts | You can set a steady rate, but not waves of traffic |
+| TLS 1.1 and older | These are no longer safe, and boha refuses them |
 | Skipping certificate checks | For your own test server, pass its certificate with `--cacert` |
 | Reusing HTTPS sessions | Every new connection does the full handshake, like a first-time visitor |
 | Windows and macOS | Windows is not tested. An earlier version passed its tests on macOS, but this one has only run on Linux |
 
 oha does more than boha, so use it if you need these.
+
+**One extra HTTPS connection.** Before an HTTPS run, boha connects once to see which TLS version the server speaks. It
+sends no request on it, so your request count stays exact.
 
 **Comparing numbers with oha's own output?** boha's `requestsPerSec` counts only finished requests, while oha's
 also counts failed ones. boha's JSON has oha's main sections, not all of them.
@@ -255,9 +285,11 @@ also counts failed ones. boha's JSON has oha's main sections, not all of them.
 | `wire.blood` | Reading HTTP/1.1 replies |
 | `h2.blood` | HTTP/2 |
 | `secure.blood` | HTTPS |
+| `probe.blood` | Asking a server which TLS version it speaks |
 | `hist.blood` | The fixed table of response times |
 | `live.blood`, `report.blood` | The live screen, and the results |
 | `vendor/tls/` | Blood's TLS package with our changes, listed in `CHANGES.patch` |
+| `vendor/tls12/` | TLS 1.2 from blood-browser, with our changes listed the same way |
 | `bench/` | Every test, and its results |
 | `docs/`, `site/` | The website |
 
@@ -276,6 +308,7 @@ python3 details.py                                   # memory, response times an
 python3 attack.py 20000                              # broken and hostile servers
 python3 check_options.py                             # timed runs, rates, timeouts and frozen servers
 python3 check_https.py                               # HTTPS, headers and uploads
+python3 check_tls12.py                               # TLS 1.2 with every cipher, and what must be refused
 python3 check_http2.py                               # HTTP/2, with a strict library and hostile servers
 python3 check_swap.py                                # certificates swapped mid-run
 python3 record.py && python3 film.py                 # the race video
@@ -287,6 +320,8 @@ sh setup.sh stop
 
 oha is by [hatoo](https://github.com/hatoo) and contributors, under the MIT licence (see `LICENSE-oha`). Blood
 is by Anomaly, also under the MIT licence (see `vendor/tls/LICENSE`).
+The TLS 1.2 code is from [blood-browser](https://github.com/context-dot-dev/blood-browser), under the MIT licence (see
+`vendor/tls12/LICENSE`).
 The signature test cases in `vendor/tls/p256_wycheproof_tests.blood` come from
 [Wycheproof](https://github.com/C2SP/wycheproof), under the Apache 2.0 licence.
 boha is an independent rebuild and is not affiliated with oha or Blood. It exists because oha set the bar.

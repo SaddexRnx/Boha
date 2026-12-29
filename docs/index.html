@@ -84,6 +84,17 @@
 <tr><th scope="row">k6</th><td>27,259</td><td>95.5 MB</td></tr>
 </tbody></table></div>
 <p class="note">A tiny page over HTTPS, one request at a time on each connection. With 10 or 50 at once, h2load and boha are about level.</p>
+<h3>With older HTTPS (TLS 1.2)</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="boha against six others with TLS 1.2"><table><thead><tr><th scope="col">Tool</th><th scope="col">Requests per second</th><th scope="col">Memory</th></tr></thead><tbody>
+<tr class=me><th scope="row">boha</th><td>246,753</td><td>5.7 MB</td></tr>
+<tr><th scope="row">wrk</th><td>174,074</td><td>11.8 MB</td></tr>
+<tr><th scope="row">bombardier</th><td>157,018</td><td>14.9 MB</td></tr>
+<tr><th scope="row">oha</th><td>128,165</td><td>201 MB</td></tr>
+<tr><th scope="row">ab</th><td>119,025</td><td>47.1 MB</td></tr>
+<tr><th scope="row">hey</th><td>38,858</td><td>89.0 MB</td></tr>
+<tr><th scope="row">k6</th><td>24,962</td><td>85.7 MB</td></tr>
+</tbody></table></div>
+<p class="note">A tiny page. Many sites still use TLS 1.2, and boha picks the right version by itself. It also won all 45 head-to-head rounds here: 30 against wrk and 15 against oha.</p>
 <h3>Head-to-head rounds</h3>
 <div class="scroll" tabindex="0" role="region" aria-label="boha in head-to-head rounds"><table><thead><tr><th scope="col">Test</th><th scope="col">Rival</th><th scope="col">boha’s lead</th><th scope="col">Rounds won</th></tr></thead><tbody>
 <tr><th scope="row">HTTP, 2-byte page</th><td>wrk</td><td>+72%</td><td>24 of 25</td></tr>
@@ -94,7 +105,7 @@
 <tr><th scope="row">HTTP, 10 KB page</th><td>oha</td><td>+47%</td><td>15 of 15</td></tr>
 <tr><th scope="row">HTTPS, 2-byte page</th><td>oha</td><td>+83%</td><td>15 of 15</td></tr>
 </tbody></table></div>
-<p class="note">Over HTTP/1.1. Each set of rounds was run once with version 0.1.0, and nothing was left out. Version 0.2.0 is just as fast.</p>
+<p class="note">Over HTTP/1.1. Each set of rounds was run once with version 0.1.0, and nothing was left out. Later versions are just as fast.</p>
 <h3>Where boha is not faster</h3>
 <p class="note"><b>The big lead over wrk is for a server on your own computer,</b> tested as localhost, that uses more than one process. In other cases the two are about level: boha won 10 of 15 rounds when the same computer was reached by its network address, and 5 of 15 against a server with one process.</p>
 <p class="note"><b>Over the internet, every tool is about level.</b> We tried six of them on this website with 330 visits a round. boha managed 545 requests a second and the others 443 to 524, but the results overlap too much to call it a win. Most of the time goes on waiting for the website.</p>
@@ -132,10 +143,10 @@ t.hold_ns = add_time(t.hold_ns, t.hold_ns * <span class="n">3</span>)</pre></fig
 </section>
 <section class="pad band" id="good-to-know">
 <h2>Good to know before you use it</h2>
-<div class="safety"><h3>Use fake data over HTTPS</h3><p>Don’t send real passwords or keys through boha. Its encryption code comes from Blood, which is still experimental, and we changed parts of it. It passes our tests, but no independent security expert has checked it.</p></div>
+<div class="safety"><h3>Use fake data over HTTPS</h3><p>Don’t send real passwords or keys through boha. Its encryption code comes from two projects that are still experimental, Blood and blood-browser, and we changed parts of both. It passes our tests, but no independent security expert has checked it.</p></div>
 <h3>What’s not there yet</h3>
 <dl>
-<div><dt>Older HTTPS (TLS 1.2)</dt><dd>Sites without the newer TLS 1.3 can’t be tested.</dd></div>
+<div><dt>TLS 1.1 and older</dt><dd>These are no longer safe, and boha refuses them.</dd></div>
 <div><dt>HTTP/3</dt><dd>boha uses HTTP/1.1 or HTTP/2, and nearly every site accepts both.</dd></div>
 <div><dt>Waves of traffic</dt><dd>You can set a steady rate, but not bursts.</dd></div>
 <div><dt>Skipping certificate checks</dt><dd>For your own test server, pass its certificate with <code>--cacert</code>.</dd></div>

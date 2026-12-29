@@ -38,6 +38,9 @@ pub struct Plan {
     pub correct: bool = false
 }
 
+/// The protocol to ask for inside TLS.
+pub fn alpn_of(plan: Plan) -> str { if plan.parallel > 0 { "h2" } else { "http/1.1" } }
+
 /// What the threads of a run share.
 priv struct Run {
     priv plan: Plan

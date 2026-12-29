@@ -150,9 +150,9 @@ test "addresses become targets" {
 }
 
 test "requests carry the method, headers and body asked for" {
-    assert sent_for("http://a.test/x", "GET", [], .None)? == "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nUser-Agent: boha/0.2.0\r\n\r\n"
+    assert sent_for("http://a.test/x", "GET", [], .None)? == "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nUser-Agent: boha/0.3.0\r\n\r\n"
     let post: str = sent_for("http://a.test/x", "POST", ["host:  b.test ", "X-Two: 2:3", "ACCEPT: text/html"], .Some("hi"))?
-    assert post == "POST /x HTTP/1.1\r\nUser-Agent: boha/0.2.0\r\nhost: b.test\r\nX-Two: 2:3\r\nACCEPT: text/html\r\nContent-Length: 2\r\n\r\nhi"
+    assert post == "POST /x HTTP/1.1\r\nUser-Agent: boha/0.3.0\r\nhost: b.test\r\nX-Two: 2:3\r\nACCEPT: text/html\r\nContent-Length: 2\r\n\r\nhi"
     for bad in ["no colon", ": empty", "a b: c", "x: 1\r\ny: 2", "Content-Length: 9"] {
         assert (try sent_for("http://a.test/", "GET", [bad.clone()], .None)) is .Err
     }
