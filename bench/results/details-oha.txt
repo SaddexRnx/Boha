@@ -1,0 +1,12 @@
+Memory after 10 million requests, one run each
+  boha       4.5 MB    408,508/s
+  oha     2181.9 MB    181,731/s
+Response times at a steady 20,000 requests per second, 5 rounds of 4 s
+  boha  half within 0.036 to 0.037 ms, 99% within 0.087 to 0.092 ms
+  oha   half within 0.097 to 0.106 ms, 99% within 0.261 to 0.310 ms
+New connection for every request, HTTP, 15 rounds
+  boha 65,046, oha 51,147 (+27%). boha won 15 of 15
+New connection for every request, HTTPS, full handshakes, 15 rounds
+  boha 5,938, oha 4,064 (+46%). boha won 15 of 15
+New connection for every request, HTTPS, oha reusing sessions, 15 rounds
+  boha 5,434, oha 5,195 (+5%). boha won 13 of 15

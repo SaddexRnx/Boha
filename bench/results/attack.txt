@@ -1,0 +1,8 @@
+PASS random broken replies            100000/100000 counted, 35 MB, 12.0 s  
+PASS random broken replies, HTTPS     10000/10000 counted, 57 MB, 4.3 s  
+PASS junk instead of HTTPS            25000/25000 counted, 55 MB, 4.4 s  
+PASS endless headers                  40/40 counted, 22 MB, 0.0 s  
+PASS endless 100 Continue             40/40 counted, 30 MB, 6.0 s  
+PASS endless chunk size               40/40 counted, 22 MB, 0.0 s  
+PASS endless body                     40/40 counted, 27 MB, 6.0 s  
+PASS one byte at a time, never done   40/40 counted, 26 MB, 4.0 s  

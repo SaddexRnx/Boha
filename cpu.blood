@@ -1,0 +1,346 @@
+/// Keeps each connection on the CPU that already serves it.
+///
+/// When the server runs on this same computer, a request that crosses from one CPU to another has
+/// to wake the other CPU and move its memory over, which can cost more than the request itself. So
+/// each thread stays on one CPU, and idle connections change hands until every thread holds the
+/// ones whose replies come from its own CPU. That slows some servers down, such as those with a
+/// single thread, so a run tries both ways, keeps the faster one, and checks again now and then.
+/// Linux only; elsewhere, nothing here does anything.
+namespace boha
+
+/// A set of CPUs, as `cpu_set_t` lays it out: bit `c % 64` of word `c / 64` is CPU `c`.
+@derive(Copy)
+@repr(C)
+pub struct CpuSet { priv words: [u64; 16] = [0; 16] }
+
+@derive(Copy)
+@repr(C)
+pub struct SockInt { priv value: i32 = 0 }
+
+/// The system calls that the standard library does not offer.
+shareable extern service Kernel {
+    /// Lets another thread that is ready use this CPU first.
+    fn yield_now() -> i32 = "sched_yield"
+    @target(os: "linux")
+    fn get_affinity(pid: i32, size: u64, mut set: CpuSet) -> i32 = "sched_getaffinity"
+    @target(os: "linux")
+    fn set_affinity(pid: i32, size: u64, set: CpuSet) -> i32 = "sched_setaffinity"
+    @target(os: "linux")
+    fn socket_option(fd: i32, level: i32, name: i32, mut value: SockInt, mut size: SockInt) -> i32 = "getsockopt"
+}
+
+priv const SET_BYTES: u64 = 128
+priv const SOL_SOCKET: i32 = 1
+priv const SO_INCOMING_CPU: i32 = 49
+
+/// The CPUs this thread may run on, or an empty set when that is unknown.
+pub fn cpus_allowed() -> CpuSet needs { Kernel } {
+    let set = CpuSet {}
+    if std.os.target() is .Linux {
+        // Thread 0 means the caller.
+        if Kernel.get_affinity(0, SET_BYTES, mut set) < 0 { return CpuSet {} }
+    }
+    set
+}
+
+/// The numbers of the CPUs in `set`, lowest first.
+pub fn cpus_in(set: CpuSet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for cpu in 0u64..1024 { if (set.words[cpu / 64] >> (cpu % 64)) & 1 == 1 { out.push(cpu) } }
+    out
+}
+
+pub fn cpu_only(cpu: u64) -> CpuSet {
+    let set = CpuSet {}
+    set.words[cpu / 64] = 1u64 << (cpu % 64)
+    set
+}
+
+/// Lets this thread run on the CPUs in `set` and no others. A refusal costs speed, not correctness.
+pub fn stay_on(set: CpuSet) needs { Kernel } {
+    if std.os.target() is .Linux { let _ = Kernel.set_affinity(0, SET_BYTES, set) }
+}
+
+/// The CPU that handled the last data to arrive on `fd`. With a server on this computer, that is
+/// the CPU the server sent it from.
+pub fn cpu_of(fd: std.os.Fd) -> Option<u64> needs { Kernel } {
+    if std.os.target() is .Linux {
+        let value = SockInt {}
+        let size = SockInt { value: 4 }
+        let failed: bool = Kernel.socket_option(fd.borrow().raw_fd(), SOL_SOCKET, SO_INCOMING_CPU, mut value, mut size) < 0
+        if !failed && value.value >= 0 { return .Some(value.value.to_u64()) }
+    }
+    .None
+}
+
+/// How often a thread looks at which CPUs serve its connections.
+priv const LOOK_NS: u64 = 5000000
+/// What each connection adds to that, so that looking never takes much of the time.
+priv const LOOK_EACH_NS: u64 = 20000
+
+/// Where threads hand each other idle connections.
+pub struct Exchange {
+    /// The CPU for each thread while sorting is on, or empty when this run never sorts.
+    pub cpus: Vec<u64>
+    /// For each thread, the connections waiting for it.
+    priv waiting: Vec<Vec<Conn>>
+    /// How many connections each thread has, those waiting for it included.
+    priv held: Vec<u64>
+    /// A thread with this many or fewer gives none away unless it gets one back.
+    priv least: u64
+    /// Whether threads stay on their CPUs and sort. Thread 0 decides, by trying.
+    priv on: bool = true
+    /// Whether a thread that doesn't sort saw signs that it should.
+    priv hopeful: bool = false
+}
+
+pub fn exchange_new(plan: Plan, threads: u64) -> Exchange needs { Kernel } {
+    let x = Exchange { cpus: exchange_cpus(plan, threads), waiting: [], held: [], least: plan.conns / threads / 4 }
+    for t in 0..threads {
+        x.waiting.push(Vec.new())
+        x.held.push(share_of(plan.conns, threads, t))
+    }
+    x
+}
+
+/// The CPU for each thread, or none when connections should stay where they are.
+priv fn exchange_cpus(plan: Plan, threads: u64) -> Vec<u64> needs { Kernel } {
+    let local: bool = match plan.addr {
+        .V4 { ip, .. } => (ip.addr >> 24) == 127
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST
+    }
+    // A set rate leaves time to spare, and a connection used only once has nowhere to go.
+    if !local || plan.rate > 0 || plan.one_shot || threads < 2 || plan.conns < threads * 2 { return [] }
+    let cpus: Vec<u64> = cpus_in(cpus_allowed())
+    if cpus.len() < threads { return [] }
+    cpus.truncate(threads)
+    cpus
+}
+
+/// Closes the connections nobody took.
+pub fn exchange_close(move x: Exchange) needs { std.sys.Net } {
+    let Exchange { waiting, .. } = move x
+    for conns in move waiting { for conn in move conns { conn_close(move conn) } }
+}
+
+/// How long each way of running gets to settle, and then to show its speed.
+priv const SETTLE_NS: u64 = 40000000
+priv const MEASURE_NS: u64 = 40000000
+/// How long the first verdict stands. Each one after that stands four times as long.
+priv const FIRST_HOLD_NS: u64 = 1000000000
+/// How many looks in a row must find several CPUs at work before sorting is worth another try.
+priv const SIGNS: u64 = 3
+
+/// The comparison between running with and without sorting.
+priv struct Trial {
+    /// The way being measured now.
+    priv on: bool = true
+    priv measuring: bool = false
+    /// When the current step ends.
+    priv until: u64
+    /// Where the count of requests stood when measuring began, and when that was.
+    priv count: u64 = 0
+    priv since: u64 = 0
+    /// The speed of the other way, once it has been measured.
+    priv rival: Option<f64> = .None
+    priv hold_ns: u64 = FIRST_HOLD_NS
+}
+
+/// Moves the trial on. `count` is how many requests the whole run has begun. Afterwards `t.on`
+/// says how to run.
+priv fn trial_step(mut t: Trial, now: u64, count: u64) {
+    if now < t.until { return }
+    if !t.measuring {
+        t.measuring = true
+        t.count = count
+        t.since = now
+        t.until = now + MEASURE_NS
+        return
+    }
+    t.measuring = false
+    let speed: f64 = (count - t.count).to_f64() / (now - t.since).to_f64()
+    let .Some(rival) = t.rival else {
+        t.rival = .Some(speed)
+        t.on = !t.on
+        t.until = now + SETTLE_NS
+        return
+    }
+    // The way in force is the one just measured. Keep it if it won.
+    if speed < rival { t.on = !t.on }
+    t.rival = .None
+    t.until = now + t.hold_ns
+    t.hold_ns = add_time(t.hold_ns, t.hold_ns * 3)
+}
+
+/// One thread's part in the sorting.
+priv struct Sorter {
+    priv me: u64
+    /// The CPU this thread stays on while sorting is on.
+    priv home: u64
+    /// The CPUs it may use while sorting is off.
+    priv anywhere: CpuSet
+    priv on: bool = false
+    priv next_look: u64 = 0
+    priv signs: u64 = 0
+    priv trial: Trial
+}
+
+priv fn sorter_new(me: u64, home: u64, now: u64) -> Sorter needs { Kernel } {
+    Sorter { me, home, anywhere: cpus_allowed(), trial: Trial { until: now + SETTLE_NS } }
+}
+
+/// Turns sorting on or off for this thread.
+priv fn sorter_set(mut s: Sorter, on: bool) needs { Kernel } {
+    if s.on == on { return }
+    s.on = on
+    s.signs = 0
+    stay_on(if on { cpu_only(s.home) } else { s.anywhere })
+}
+
+/// Thread 0 decides whether to sort, from how many requests the run has begun.
+priv fn decide(mut s: Sorter, now: u64, count: u64, exchange: std.sync.Mutex<Exchange>) {
+    if s.me != 0 { return }
+    let holding: bool = !s.trial.measuring && s.trial.rival is .None
+    let hopeful: bool = holding && !s.trial.on && exchange.with { x => x.hopeful }
+    if hopeful { s.trial.until = now }
+    if now < s.trial.until { return }
+    trial_step(mut s.trial, now, count)
+    let on: bool = s.trial.on
+    exchange.with { mut x =>
+        x.on = on
+        x.hopeful = false
+    }
+}
+
+/// Follows what was decided, and answers the next connection sent here.
+priv fn take_waiting(mut s: Sorter, exchange: std.sync.Mutex<Exchange>) -> Option<Conn> needs { Kernel } {
+    let (next, on): (Option<Conn>, bool) = exchange.with { mut x =>
+        (try { .Some(x.waiting[s.me].pop()?) } catch { std.NotFound { .. } => .None }, x.on)
+    }
+    sorter_set(mut s, on)
+    next
+}
+
+/// Now and then, moves idle connections to the thread that should have them.
+priv fn sort_idle(mut s: Sorter, mut w: Worker, now: u64, exchange: std.sync.Mutex<Exchange>)
+    needs { std.sys.Net, std.sys.Poll, Kernel }
+{
+    if now < s.next_look { return }
+    s.next_look = now + LOOK_NS + w.conns.len() * LOOK_EACH_NS
+    if !s.on {
+        // A server with one thread is on one CPU at a time. Sorting can't help it, and trying
+        // unsettles it for a while, so wait for a sign that this one has more.
+        s.signs = if served_by_several(w) { s.signs + 1 } else { 0 }
+        if s.signs == SIGNS { exchange.with { mut x => x.hopeful = true } }
+    }
+    for _ in 0..w.idle.len {
+        let slot: u64 = ring_pop(mut w.idle)
+        let cpu: Option<u64> = if s.on { cpu_of(w.conns[slot].fd) } else { .None }
+        let to: Option<u64> = exchange.with { x => if s.on { thread_on(x, s.me, cpu) } else { thread_short(x, s.me) } }
+        let gone: bool = if to is .Some(t) { hand_over(s.me, t, slot, mut w, exchange) } else { false }
+        if !gone { ring_push(mut w.idle, slot) }
+    }
+}
+
+/// Whether at least a tenth of the connections were last served by another CPU than the first was.
+priv fn served_by_several(w: Worker) -> bool needs { Kernel } {
+    let first: Option<u64> = .None
+    let seen: u64 = 0
+    let others: u64 = 0
+    for conn in w.conns {
+        if conn.stale { continue }
+        let cpu: Option<u64> = cpu_of(conn.fd)
+        seen += 1
+        if first is .None { first = cpu } else if cpu != first { others += 1 }
+    }
+    others * 10 >= seen && others * 10 <= seen * 9 && others > 0
+}
+
+/// The other thread that stays on `cpu`, if thread `me` can spare a connection for it. The load
+/// stays roughly even: a thread low on connections gives only to one that has no more than it.
+priv fn thread_on(x: Exchange, me: u64, cpu: Option<u64>) -> Option<u64> {
+    let .Some(c) = cpu else { return .None }
+    for t in 0..x.cpus.len() {
+        if t != me && x.cpus[t] == c && (x.held[me] > x.least || x.held[me] >= x.held[t]) { return .Some(t) }
+    }
+    .None
+}
+
+/// The thread with the fewest connections, if thread `me` should even things out with it.
+priv fn thread_short(x: Exchange, me: u64) -> Option<u64> {
+    let least: u64 = me
+    for t in 0..x.held.len() { if x.held[t] < x.held[least] { least = t } }
+    if x.held[me] > x.held[least] + 1 { .Some(least) } else { .None }
+}
+
+/// Sends the idle connection in `slot` to thread `to`, and answers whether it went.
+priv fn hand_over(me: u64, to: u64, slot: u64, mut w: Worker, exchange: std.sync.Mutex<Exchange>) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+{
+    if w.conns[slot].stale || w.conns[slot].wire.len() > 0 { return false }
+    // The slot stays behind with an unconnected socket, for the next connection to arrive.
+    let spare: std.os.Fd = match (try std.sys.Net.socket(w.family, .Stream)) {
+        .Ok(fd) => fd
+        .Err(_) => return false
+    }
+    stop_listening(w.conns[slot], mut w.desk)
+    let conn: Conn = std.mem.replace(mut w.conns[slot], Conn { slot, fd: move spare })
+    w.empty.push(slot)
+    exchange.with { mut x =>
+        x.held[me] -= 1
+        x.held[to] += 1
+        x.waiting[to].push(move conn)
+    }
+    true
+}
+
+/// Runs a trial against a server that begins `with` requests a tick when sorted and `without` when
+/// not, and answers how many of 10,000 ticks of a millisecond were sorted.
+priv fn sorted_ticks(with: u64, without: u64) -> u64 {
+    let t = Trial { until: SETTLE_NS }
+    let count: u64 = 0
+    let sorted: u64 = 0
+    for tick in 0u64..10000 {
+        trial_step(mut t, tick * 1000000, count)
+        count += if t.on { with } else { without }
+        if t.on { sorted += 1 }
+    }
+    sorted
+}
+
+test "a trial spends nearly all its time on the faster way" {
+    assert sorted_ticks(450, 250) > 9000
+    assert sorted_ticks(180, 250) < 1000
+}
+
+test "connections go where they belong, and the load stays even" {
+    let x = Exchange { cpus: [4, 7], waiting: [], held: [25, 25], least: 6 }
+    assert thread_on(x, 0, .Some(7)) == .Some(1) && thread_on(x, 1, .Some(4)) == .Some(0)
+    // Its own CPU, one that no thread stays on, and none at all.
+    assert thread_on(x, 0, .Some(4)) is .None && thread_on(x, 0, .Some(5)) is .None && thread_on(x, 0, .None) is .None
+    assert thread_short(x, 0) is .None
+    x.held = [6, 44]
+    assert thread_on(x, 0, .Some(7)) is .None && thread_on(x, 1, .Some(4)) == .Some(0)
+    assert thread_short(x, 1) == .Some(0) && thread_short(x, 0) is .None
+    provide { std.sys.Net.Live } { exchange_close(move x) }
+}
+
+test "a set holds the CPUs put in it" {
+    assert cpus_in(CpuSet {}).is_empty()
+    for cpu in [0u64, 1, 63, 64, 1023] { assert cpus_in(cpu_only(cpu)) == [cpu] }
+}
+
+test "a thread can be kept on one CPU and let go again" {
+    provide { Kernel } {
+        let all: CpuSet = cpus_allowed()
+        let cpus: Vec<u64> = cpus_in(all)
+        // Other systems can't say, and then boha never tries.
+        assert cpus.is_empty() == !(std.os.target() is .Linux)
+        for cpu in cpus {
+            stay_on(cpu_only(cpu))
+            assert cpus_in(cpus_allowed()) == [cpu]
+        }
+        stay_on(all)
+        assert cpus_in(cpus_allowed()) == cpus
+    }
+}

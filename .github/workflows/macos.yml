@@ -1,0 +1,27 @@
+# Apart from the Linux tests because GitHub often has no Mac to spare, which would look like a failure.
+# Runs every Monday, and whenever someone starts it from the Actions page.
+name: macos
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 1"
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o install.sh
+          sh install.sh --version 0.0.26
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Unit tests
+        run: blood test
+      - name: Build
+        run: blood build boha.main -o boha
+      - name: Count check against a real server
+        run: sh bench/check_count.sh

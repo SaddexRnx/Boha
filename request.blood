@@ -1,0 +1,140 @@
+/// What to ask for and whom to ask: addresses, the bytes of a request, and redirects.
+namespace boha
+
+pub struct Target {
+    pub host: str
+    pub port: u16
+    pub secure: bool
+    /// What the Host header says.
+    pub shown: str
+    /// Path and query, as the request line has them.
+    pub path: str
+}
+
+/// Splits `text` into what to dial and what to ask for.
+pub fn target_of(text: str) -> Target fails { Usage } {
+    let u: std.url.Url = std.url.parse(text) catch { _ => fail Usage { message: "not a valid address: $text" } }
+    if u.scheme != "http" && u.scheme != "https" { fail Usage { message: "only http:// and https:// addresses work, not ${u.scheme}://" } }
+    if u.host.is_empty() { fail Usage { message: "the address has no host" } }
+    if !u.userinfo.is_empty() { fail Usage { message: "put the login in a header (-H 'Authorization: ...'), not in the address" } }
+    let secure: bool = u.scheme == "https"
+    let path: str = u.path.clone()
+    if u.query is .Some(q) { path.push("?$q") }
+    // `u.port` is already `None` for the scheme's own port.
+    let shown: str = if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() }
+    Target { host: u.host.replace("[", "").replace("]", ""), port: u.port ?? (if secure { 443 } else { 80 }), secure, shown, path }
+}
+
+/// Whether `text` is an RFC 9110 token, as methods and header names must be.
+priv fn is_token(text: str) -> bool {
+    if text.is_empty() { return false }
+    for b in std.bytes.of_str(text) {
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+            || b == '*' || b == '+' || b == '^' || b == '|' || b == '~' || b == '`' || b == '\''
+        if !ok { return false }
+    }
+    true
+}
+
+/// Builds the exact bytes of one request. A header the caller gives replaces the usual one.
+pub fn request_of(t: Target, method: str, headers: Vec<str>, body: Option<Vec<u8>>, one_shot: bool) -> Vec<u8> fails { Usage } {
+    if !is_token(method) || method == "CONNECT" { fail Usage { message: "not a method boha can send: $method" } }
+    let rest: str = ""
+    let given: Vec<str> = []
+    for h in headers {
+        let colon: u64 = h.find(":") catch { _ => fail Usage { message: "a header needs a colon, such as 'Accept: text/html': $h" } }
+        let written: str = h[0..colon].clone()
+        let name: str = std.text.ascii_lower_str(written)
+        let after: str = h[colon + 1..h.len()].clone()
+        let value: str = after.trim().clone()
+        if !is_token(name) { fail Usage { message: "not a header name: $h" } }
+        for b in std.bytes.of_str(value) {
+            if (b < ' ' && b != '\t') || b == 127 { fail Usage { message: "a header can't contain line breaks or control characters: $name" } }
+        }
+        if name == "content-length" || name == "transfer-encoding" || name == "connection" {
+            fail Usage { message: "boha sets $name itself" }
+        }
+        rest.push("$written: $value\r\n")
+        given.push(name.clone())
+    }
+    let s: str = "$method ${t.path} HTTP/1.1\r\n"
+    for (name, value) in [("Host", t.shown.clone()), ("Accept", "*/*"), ("User-Agent", "boha/$VERSION")] {
+        if !given.contains(std.text.ascii_lower_str(name)) { s.push("$name: $value\r\n") }
+    }
+    s.push(rest)
+    if one_shot { s.push("Connection: close\r\n") }
+    if body is .Some(b) {
+        s.push("Content-Length: ${b.len()}\r\n")
+    } else if method == "POST" || method == "PUT" || method == "PATCH" {
+        s.push("Content-Length: 0\r\n")
+    }
+    s.push("\r\n")
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    if body is .Some(b) { raw.push_bytes(b.view_of()) }
+    raw
+}
+
+/// What to ask for, before it becomes bytes.
+pub struct Ask {
+    pub url: str
+    pub method: str
+    pub headers: Vec<str>
+    pub body: Option<Vec<u8>>
+}
+
+/// Where a redirect with `status` to `location` leads. As browsers do, 303 becomes a GET, and so
+/// do 301 and 302 after a POST. A login or cookie never goes along to another site.
+pub fn follow(ask: Ask, status: u64, location: str) -> Ask fails { Usage } {
+    let old: std.url.Url = std.url.parse(ask.url) catch { _ => fail Usage { message: "not a valid address: ${ask.url}" } }
+    let next: std.url.Url = old.resolve(location) catch { _ => fail Usage { message: "the page forwards to something that is not an address: $location" } }
+    if next.scheme != "http" && next.scheme != "https" { fail Usage { message: "the page forwards to ${next.scheme}://, which boha can't test" } }
+    let same: bool = next.scheme == old.scheme && next.host == old.host && next.port == old.port
+    let plain: bool = (status == 303 && ask.method != "HEAD") || ((status == 301 || status == 302) && ask.method == "POST")
+    let headers: Vec<str> = []
+    for h in ask.headers {
+        let name: str = std.text.ascii_lower_str(h).clone()
+        if !same && (name.starts_with("authorization:") || name.starts_with("cookie:") || name.starts_with("proxy-authorization:") || name.starts_with("host:")) { continue }
+        if plain && name.starts_with("content-type:") { continue }
+        headers.push(h.clone())
+    }
+    let url: str = next.text.clone()
+    if next.fragment is .Some(part) { url = url[0..url.len() - part.len() - 1].clone() }
+    Ask { url, method: if plain { "GET" } else { ask.method.clone() }, headers, body: if plain { .None } else { ask.body.clone() } }
+}
+
+priv fn sent_for(url: str, method: str, headers: Vec<str>, body: Option<str>) -> str fails { Usage } {
+    let raw: Option<Vec<u8>> = if body is .Some(b) { .Some(std.bytes.of_str(b)) } else { .None }
+    std.text.from_utf8(request_of(target_of(url)?, method, headers, raw, false)?) ?? ""
+}
+
+test "addresses become targets" {
+    let t: Target = target_of("http://Example.com:8080/a?b=1#c")?
+    assert t.host == "example.com" && t.port == 8080 && !t.secure && t.shown == "example.com:8080" && t.path == "/a?b=1"
+    let s: Target = target_of("https://example.com")?
+    assert s.port == 443 && s.secure && s.shown == "example.com" && s.path == "/"
+    assert target_of("http://[::1]/")?.host == "::1"
+    for bad in ["ftp://example.com", "example.com", "https://me:pw@example.com"] { assert (try target_of(bad)) is .Err }
+}
+
+test "requests carry the method, headers and body asked for" {
+    assert sent_for("http://a.test/x", "GET", [], .None)? == "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nUser-Agent: boha/0.1.0\r\n\r\n"
+    let post: str = sent_for("http://a.test/x", "POST", ["host:  b.test ", "X-Two: 2:3", "ACCEPT: text/html"], .Some("hi"))?
+    assert post == "POST /x HTTP/1.1\r\nUser-Agent: boha/0.1.0\r\nhost: b.test\r\nX-Two: 2:3\r\nACCEPT: text/html\r\nContent-Length: 2\r\n\r\nhi"
+    for bad in ["no colon", ": empty", "a b: c", "x: 1\r\ny: 2", "Content-Length: 9"] {
+        assert (try sent_for("http://a.test/", "GET", [bad.clone()], .None)) is .Err
+    }
+    assert (try sent_for("http://a.test/", "GE T", [], .None)) is .Err
+}
+
+test "redirects lead where a browser would go, without the login" {
+    let ask = Ask { url: "https://a.test/x/y?q=1", method: "POST", headers: ["Authorization: s", "X-A: 1", "Content-Type: t"], body: .Some(std.bytes.of_str("hi")) }
+    let near: Ask = follow(ask, 307, "../z#top")?
+    assert near.url == "https://a.test/z" && near.method == "POST" && near.headers.len() == 3 && near.body is .Some
+    let get: Ask = follow(ask, 302, "/z")?
+    assert get.method == "GET" && get.body is .None && get.headers == ["Authorization: s", "X-A: 1"]
+    for away in ["https://b.test/", "http://a.test/", "https://a.test:444/", "//b.test/"] {
+        assert follow(ask, 308, away)?.headers == ["X-A: 1", "Content-Type: t"]
+    }
+    assert (try follow(ask, 301, "ftp://a.test/")) is .Err
+}

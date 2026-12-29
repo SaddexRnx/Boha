@@ -1,0 +1,16 @@
+  round  1: boha   207,109   oha   146,965   boha
+  round  2: boha   211,852   oha   145,088   boha
+  round  3: boha   200,820   oha   139,513   boha
+  round  4: boha   210,382   oha   138,740   boha
+  round  5: boha   211,013   oha   123,309   boha
+  round  6: boha   210,641   oha   144,157   boha
+  round  7: boha   211,350   oha   139,184   boha
+  round  8: boha   185,702   oha   147,128   boha
+  round  9: boha   213,775   oha   109,328   boha
+  round 10: boha   203,647   oha   149,911   boha
+  round 11: boha   215,083   oha   146,810   boha
+  round 12: boha   224,389   oha   143,486   boha
+  round 13: boha   182,340   oha   122,981   boha
+  round 14: boha   213,765   oha   147,589   boha
+  round 15: boha   215,521   oha   143,944   boha
+http://127.0.0.1:9300/10k, 50 connections: boha 211,013, oha 143,944 (+47%). boha won 15 of 15, luck 6.1e-05

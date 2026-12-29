@@ -1,34 +1,31 @@
 name: test
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Blood
+      - uses: actions/checkout@v5
+      - name: Install Blood, nginx and GNU time
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o install.sh
           sh install.sh --version 0.0.26
+          rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -y -q nginx time
       - name: Unit tests
         run: blood test
       - name: Build
         run: blood build boha.main -o boha
       - name: Count check against a real server
+        run: sh bench/check_count.sh
+      - name: Hostile servers and swapped certificates
         run: |
-          python3 bench/count.py mix 9500 & sleep 2
-          ./boha -n 4000 -c 20 --output-format json http://127.0.0.1:9500/ | tee out.json
-          curl -s http://127.0.0.1:9500/stats | tee stats.json
-          python3 -c "
-          import json
-          d = json.load(open('out.json')); s = json.load(open('stats.json'))
-          assert d['statusCodeDistribution'] == {'200': 2000, '404': 1000, '500': 1000}, d
-          assert s['requests'] == 4000 and not d['errorDistribution'], (s, d)
-          print('every request accounted for')"
+          export BOHA="$PWD/boha"
+          cd bench
+          sh setup.sh
+          python3 attack.py 20000
+          python3 check_swap.py

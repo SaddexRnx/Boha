@@ -4,6 +4,8 @@ namespace boha
 
 pub const TICK_NS: u64 = 100000000
 priv const WIDTH: u64 = 72
+/// Columns in the speed chart, one a tick.
+priv const CHART_WIDTH: u64 = WIDTH - 2
 priv const ROWS: u64 = 8
 /// How many lines one frame takes, so the next can be drawn over it.
 priv const FRAME_LINES: u64 = 25
@@ -20,6 +22,26 @@ pub fn board_new(threads: u64) -> Board {
     b
 }
 
+/// Shares what thread `me` has counted so far.
+pub fn board_share(board: std.sync.Mutex<Board>, me: u64, t: Tally) {
+    board.with { mut b =>
+        hist_copy(mut b.hists[me], t.hist)
+        b.errors[me] = tally_errors(t)
+    }
+}
+
+/// Replaces what the threads shared with the final result.
+pub fn board_finish(board: std.sync.Mutex<Board>, total: Tally) {
+    board.with { mut b =>
+        for t in 0..b.hists.len() {
+            hist_copy(mut b.hists[t], hist_new())
+            b.errors[t] = 0
+        }
+        hist_copy(mut b.hists[0], total.hist)
+        b.errors[0] = tally_errors(total)
+    }
+}
+
 /// One moment of the run, ready to draw.
 pub struct Frame {
     pub title: str
@@ -28,7 +50,7 @@ pub struct Frame {
     pub part: f64
     pub done: u64
     pub errors: u64
-    /// Requests per second in each tick so far, newest last.
+    /// Requests per second in each of the last ticks, newest last.
     pub speeds: Vec<f64>
     /// Response times since the last tick.
     pub recent: Hist
@@ -97,17 +119,15 @@ pub fn draw(f: Frame) -> str {
     let red: str = if f.errors > 0 { "\u{1b}[1;31m" } else { "\u{1b}[1m" }
     s.push("  \u{1b}[1;32m${pad(commas(speed.to_u64()), 18)}\u{1b}[0m\u{1b}[1m${pad(commas(f.done), 18)}\u{1b}[0m$red${pad(commas(f.errors), 14)}\u{1b}[0m\u{1b}[1;36m${pad(mem, 14)}\u{1b}[0m$eol$eol")
 
-    // One column a tick, the newest at the right.
-    let from: u64 = if f.speeds.len() > WIDTH - 2 { f.speeds.len() - (WIDTH - 2) } else { 0 }
     let top: f64 = 1.0
-    for i in from..f.speeds.len() { if f.speeds[i] > top { top = f.speeds[i] } }
-    s.push("  \u{1b}[2mRequests per second, last ${std.text.fmt_f64_fixed((WIDTH - 2).to_f64() / 10.0, 0)} s (top ${commas(top.to_u64())})\u{1b}[0m$eol")
+    for speed in f.speeds { if speed > top { top = speed } }
+    s.push("  \u{1b}[2mRequests per second, last ${CHART_WIDTH / 10} s (top ${commas(top.to_u64())})\u{1b}[0m$eol")
     let blocks: Vec<str> = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
     for row in 0..ROWS {
         s.push("  \u{1b}[32m")
         let floor: u64 = (ROWS - 1 - row) * 8
-        for i in from..f.speeds.len() {
-            let h: u64 = (f.speeds[i] / top * (ROWS * 8).to_f64()).to_u64()
+        for speed in f.speeds {
+            let h: u64 = (speed / top * (ROWS * 8).to_f64()).to_u64()
             s.push(blocks[if h <= floor { 0 } else { std.num.min<u64>(h - floor, 8) }])
         }
         s.push("\u{1b}[0m$eol")
@@ -131,6 +151,14 @@ priv fn memory_now() -> u64 needs { std.sys.Fs } {
     (std.bytes.parse_u64(raw.view_of(), 10, mut at) catch { _ => return 0 }) * 4096
 }
 
+/// Adds the newest speed, forgetting the oldest once there are more than fit on the screen.
+priv fn add_speed(mut speeds: Vec<f64>, speed: f64) {
+    speeds.push(speed)
+    if speeds.len() <= CHART_WIDTH { return }
+    for i in 1..speeds.len() { speeds[i - 1] = speeds[i] }
+    speeds.truncate(CHART_WIDTH)
+}
+
 /// Redraws every tick until `over` is told the run has ended, then once more.
 pub fn show_live(title: str, requests: u64, duration_ns: u64, begin: u64, board: std.sync.Mutex<Board>, over: std.sync.WaitFlag)
     needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
@@ -151,11 +179,21 @@ pub fn show_live(title: str, requests: u64, duration_ns: u64, begin: u64, board:
         let recent: Hist = hist_since(total, before)
         let gap: u64 = now - last
         // The last, short tick would draw a misleading speed.
-        if !ended && gap > 0 { speeds.push(recent.count.to_f64() * 1000000000.0 / gap.to_f64()) }
+        if !ended && gap > 0 { add_speed(mut speeds, recent.count.to_f64() * 1000000000.0 / gap.to_f64()) }
         let elapsed_ns: u64 = now - begin
         let done: u64 = total.count + errors
         let part: f64 = if duration_ns != NEVER { elapsed_ns.to_f64() / duration_ns.to_f64() } else { done.to_f64() / requests.to_f64() }
-        let f = Frame { title: title.clone(), elapsed_ns, part: if part > 1.0 || ended { 1.0 } else { part }, done, errors, speeds: speeds.clone(), recent: if ended { hist_since(total, hist_new()) } else { hist_since(total, before) }, memory: memory_now() }
+        // The last frame sums up the whole run.
+        let f = Frame {
+            title: title.clone(),
+            elapsed_ns,
+            part: if part > 1.0 || ended { 1.0 } else { part },
+            done,
+            errors,
+            speeds: speeds.clone(),
+            recent: if ended { hist_since(total, hist_new()) } else { hist_since(total, before) },
+            memory: memory_now(),
+        }
         let up: str = if first { "" } else { "\u{1b}[${FRAME_LINES}F" }
         std.sys.Stdio.write_out("$up${draw(f)}") ?? ()
         first = false
@@ -182,7 +220,8 @@ test "every frame has the same number of lines" {
     let h: Hist = hist_new()
     for i in 1u64..5000 { hist_add(mut h, i * 40000) }
     let speeds: Vec<f64> = []
-    for i in 0u64..300 { speeds.push(i.to_f64() * 1000.0) }
+    for i in 0u64..300 { add_speed(mut speeds, i.to_f64() * 1000.0) }
+    assert speeds.len() == CHART_WIDTH && speeds[0] == 230000.0 && speeds[CHART_WIDTH - 1] == 299000.0
     let long: str = "http://a.test/${again("x", 300)}"
     let f = Frame { title: long, elapsed_ns: 90000000000, part: 0.5, done: 123456789, errors: 7, speeds, recent: move h, memory: 4194304 }
     assert lines_in(draw(f)) == FRAME_LINES

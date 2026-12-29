@@ -1,0 +1,16 @@
+  round  1: boha   261,296   wrk   253,764   boha
+  round  2: boha   283,004   wrk   239,399   boha
+  round  3: boha   252,519   wrk   262,119   wrk
+  round  4: boha   262,558   wrk   247,364   boha
+  round  5: boha   292,242   wrk   265,098   boha
+  round  6: boha   274,277   wrk   455,150   wrk
+  round  7: boha   282,638   wrk   266,605   boha
+  round  8: boha   277,684   wrk   246,015   boha
+  round  9: boha   202,469   wrk   257,654   wrk
+  round 10: boha   242,715   wrk   442,571   wrk
+  round 11: boha   267,328   wrk   256,061   boha
+  round 12: boha   256,977   wrk   258,227   wrk
+  round 13: boha   262,860   wrk   217,887   boha
+  round 14: boha   331,527   wrk   258,594   boha
+  round 15: boha   267,290   wrk   255,932   boha
+http://this-machine:9800/, 50 connections: boha 267,290, wrk 257,654 (+4%). boha won 10 of 15, luck 0.3

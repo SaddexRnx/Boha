@@ -1,0 +1,95 @@
+/// The results, as text or as JSON.
+namespace boha
+
+/// The percentiles both reports show, and each as `hist_at` wants it.
+priv const PERCENTILES: [(str, u64); 9] = [
+    ("10", 10000), ("25", 25000), ("50", 50000), ("75", 75000), ("90", 90000),
+    ("95", 95000), ("99", 99000), ("99.9", 99900), ("99.99", 99990),
+]
+
+priv fn ms(ns: u64) -> str { "${std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 4)} ms" }
+
+pub fn render(r: Report) -> str {
+    let t = r.tally
+    let done: u64 = t.hist.count
+    let errors: u64 = tally_errors(t)
+    let secs: f64 = r.elapsed_ns.to_f64() / 1000000000.0
+    let avg: u64 = if done == 0 { 0 } else { t.hist.sum / done }
+    let low: u64 = if done == 0 { 0 } else { t.hist.min }
+    let s: str = "Summary:\n"
+    s.push("  Completed:    $done\n  Errors:       $errors\n")
+    if t.cut_off > 0 { s.push("  Cut off:      ${t.cut_off} (still running when time was up)\n") }
+    s.push("  Total:        ${std.text.fmt_f64_fixed(secs, 4)} s\n")
+    s.push("  Requests/sec: ${std.text.fmt_f64_fixed(done.to_f64() / secs, 1)}\n")
+    s.push("  Body bytes:   ${t.bytes}\n")
+    s.push("  Fastest:      ${ms(low)}\n  Average:      ${ms(avg)}\n  Slowest:      ${ms(t.hist.max)}\n")
+    s.push("\nLatency:\n")
+    for (name, at) in PERCENTILES {
+        s.push("  $name% in ${ms(hist_at(t.hist, at))}\n")
+    }
+    s.push("\nStatus codes:\n")
+    for code in 0u64..1000 {
+        if t.status[code] > 0 { s.push("  [$code] ${t.status[code]}\n") }
+    }
+    if errors > 0 {
+        s.push("\nErrors:\n")
+        for (name, n) in error_rows(t) { if n > 0 { s.push("  $name: $n\n") } }
+    }
+    s
+}
+
+priv fn error_rows(t: Tally) -> Vec<(str, u64)> {
+    [
+        ("could not connect", t.connect_errors),
+        ("connection closed before message completed", t.closed_errors),
+        ("connection broke", t.io_errors),
+        ("not valid HTTP", t.bad_errors),
+        ("timeout", t.timeout_errors),
+        (if t.tls_note.is_empty() { "TLS failed" } else { t.tls_note.clone() }, t.tls_errors),
+    ]
+}
+
+/// `ns` as seconds, or `null` when nothing finished.
+priv fn sec(ns: u64, any: bool) -> str { if any { std.text.fmt_f64_fixed(ns.to_f64() / 1000000000.0, 9) } else { "null" } }
+
+/// The same key names and units (seconds) as oha's JSON, for the parts both have.
+pub fn render_json(r: Report) -> str {
+    let t = r.tally
+    let done: u64 = t.hist.count
+    let any: bool = done > 0
+    let ended: u64 = done + tally_errors(t)
+    let secs: f64 = r.elapsed_ns.to_f64() / 1000000000.0
+    let rate: str = if ended == 0 { "null" } else { std.text.fmt_f64_fixed(done.to_f64() / ended.to_f64(), 6) }
+    let avg: u64 = if any { t.hist.sum / done } else { 0 }
+    let s: str = "{\n  \"summary\": {\n"
+    s.push("    \"successRate\": $rate,\n    \"total\": ${sec(r.elapsed_ns, true)},\n")
+    s.push("    \"slowest\": ${sec(t.hist.max, any)},\n    \"fastest\": ${sec(t.hist.min, any)},\n    \"average\": ${sec(avg, any)},\n")
+    s.push("    \"requestsPerSec\": ${std.text.fmt_f64_fixed(done.to_f64() / secs, 4)},\n    \"totalData\": ${t.bytes},\n")
+    s.push("    \"sizePerRequest\": ${if any { "${t.bytes / done}" } else { "null" }},\n    \"sizePerSec\": ${std.text.fmt_f64_fixed(t.bytes.to_f64() / secs, 4)}\n  },\n")
+    s.push("  \"latencyPercentiles\": {")
+    let sep: str = "\n"
+    for (name, at) in PERCENTILES {
+        s.push("$sep    \"p$name\": ${sec(hist_at(t.hist, at), any)}")
+        sep = ",\n"
+    }
+    s.push("\n  },\n  \"statusCodeDistribution\": {")
+    sep = "\n"
+    for code in 0u64..1000 {
+        if t.status[code] > 0 {
+            s.push("$sep    \"$code\": ${t.status[code]}")
+            sep = ",\n"
+        }
+    }
+    s.push("\n  },\n  \"errorDistribution\": {")
+    sep = "\n"
+    let rows: Vec<(str, u64)> = error_rows(t)
+    rows.push(("aborted due to deadline", t.cut_off))
+    for (name, n) in rows {
+        if n > 0 {
+            s.push("$sep    ${std.json.encode(name)}: $n")
+            sep = ",\n"
+        }
+    }
+    s.push("\n  }\n}\n")
+    s
+}

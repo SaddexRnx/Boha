@@ -1,30 +1,17 @@
-<p align="center"><a href="https://github.com/SaddexRnx/Boha"><img src="docs/logo/banner.jpg" alt="Blood × oha: boha" width="100%"></a></p>
+<p align="center"><a href="https://boha.sdxrnx.xyz"><img src="docs/logo/banner.jpg" alt="Blood × oha: boha" width="100%"></a></p>
 
-<p align="center"><b>A fast HTTP load tester with flat memory, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</b><br>10 million requests in 4 MB. The Rust original needs 1,815 MB.</p>
+<p align="center"><b>A fast HTTP load tester that uses very little memory, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</b><br>10 million requests in under 5 MB. The Rust original needs 2,182 MB.</p>
 
 <p align="center"><a href="https://github.com/SaddexRnx/Boha/actions/workflows/test.yml"><img src="https://github.com/SaddexRnx/Boha/actions/workflows/test.yml/badge.svg" alt="test status"></a></p>
 
 <p align="center"><a href="https://boha.sdxrnx.xyz"><b>boha.sdxrnx.xyz</b></a></p>
 
-<p align="center"><a href="#watch-the-race">Race</a> · <a href="#results">Benchmarks</a> · <a href="#use-it">Get started</a> · <a href="#how-we-fixed-it-and-why-it-works">How it works</a></p>
+## The race
 
-## Blood × oha
+![Seven load testers racing to 3 million requests. boha finishes in 7.7 seconds, wrk in 11.9, ab in 16.7, bombardier in 18.2 and oha in 20.0. hey and k6 are still running after 24 seconds.](docs/race.gif)
 
-| Project | What it is | By |
-|---|---|---|
-| [Blood](https://github.com/anomalyco/blood) | A new compiled language with memory safety and no garbage collector | [Anomaly](https://github.com/anomalyco) |
-| [oha](https://github.com/hatoo/oha) | A popular HTTP load tester written in Rust | [hatoo](https://github.com/hatoo) |
-| boha | The core of oha, rebuilt in Blood | [SaddexRnx](https://github.com/SaddexRnx) |
-
-Plenty of tools get rewritten in Rust. This one goes from Rust to Blood. oha set the bar and Blood gave us the
-tools, so go and give both a star.
-
-## Watch the race
-
-![boha and oha each sending 3 million requests. boha finishes in 12.2 seconds using 5 MB. oha takes 22.0 seconds and 444 MB.](docs/race.gif)
-
-*Real recordings at real speed: 3 million requests each, live charts on. The two ran one after the other on the
-same machine, so neither slowed the other down. [Watch as a video](docs/race.mp4).*
+*A real recording at real speed, one run each. The tools ran one after the other on the same machine, and the
+server did the counting. [Watch it as a video](docs/race.mp4).*
 
 ## What is boha?
 
@@ -37,173 +24,122 @@ boha tests how much traffic a website can take. It sends lots of pretend visitor
 So you find out whether your site can handle a crowd *before* the real crowd arrives.
 
 ```sh
-./boha -n 10000 -c 50 http://localhost:3000/   # 10,000 visits, 50 at a time
+./boha-linux-x64 -n 10000 -c 50 http://localhost:3000/   # 10,000 visits, 50 at a time
 ```
-
-```
-Memory after 10 million requests
-
-oha   ████████████████████████████████████████  1,815 MB
-boha  ▏                                             4 MB
-```
-
-In our tests it used **432 times less memory** and was **faster in all 9 speed tests**, by 5% to 89%.
-
-## See it
-
-**While it runs**, you get live charts:
 
 ![boha's live screen: requests per second, how many are done, errors, memory and response times](docs/live.png)
 
-**The end of the race above.** boha took 12.2 s and 5 MB, oha 22.0 s and 444 MB:
-
-![Final screens of both tools](docs/finish.png)
-
-**Head-to-head rounds**, straight from the terminal. The number after each name is requests per second:
-
-![Output of duel.py: boha ahead in all five tests](docs/rounds.png)
+It is the core of [oha](https://github.com/hatoo/oha) by [hatoo](https://github.com/hatoo), rebuilt from Rust in
+[Blood](https://github.com/anomalyco/blood), a new compiled language by [Anomaly](https://github.com/anomalyco).
+Blood × oha = boha. Go and give both a star.
 
 ## Results
 
-Compared with oha 1.17.0, using its fastest official build (PGO) with both tools' live charts turned off.
+Requests per second, higher is better. Every number comes from a file in [`bench/results`](bench/results).
 
-### Speed (requests per second, higher is better)
-
-| Test | boha | oha | Difference |
-|---|---:|---:|---:|
-| HTTP, 2-byte page, 1 million requests | **276,557** | 163,941 | +69% |
-| HTTP, 2-byte page, 10 million requests | **214,778** | 175,273 | +23% |
-| HTTP, 10 KB page | **142,895** | 131,361 | +9% |
-| HTTP, new connection for every request | **60,381** | 47,416 | +27% |
-| HTTPS, 2-byte page | **170,143** | 129,554 | +31% |
-| HTTPS, 10 KB page | **108,377** | 70,254 | +54% |
-| HTTPS, new connection every time, full handshakes | **5,960** | 4,003 | +49% |
-| HTTPS, new connection every time, oha reusing sessions | **5,262** | 5,013 | +5% |
-| Python asyncio server, 2-byte page | **134,780** | 71,450 | +89% |
-
-The two closest results were run as head-to-head rounds: boha won 15 of 15 on the 10 KB page and 50 of 61
-on the last HTTPS row. That row needs a note. oha reuses earlier HTTPS sessions, which skips most of the
-handshake, on about 72% of its "new" connections. boha always does the full handshake, as a first-time
-visitor would. With session reuse turned off on the server, both do the same work, and that is the row
-above it.
-
-### Memory (lower is better)
-
-| Requests | boha | oha |
-|---|---:|---:|
-| 1 million, HTTP | **4.0 MB** | 290.5 MB |
-| 10 million, HTTP | **4.2 MB** | 1,814.6 MB |
-| 500,000, HTTPS | **4.5 MB** | 164.8 MB |
-
-### Against other load testers
-
-Requests per second with 50 connections, medians of 5 rounds (3 for HTTPS). Memory is from the first column.
+### Against six other load testers
 
 | Tool | HTTP, 2-byte page | HTTP, 10 KB page | HTTPS, 2-byte page | Memory |
 |---|---:|---:|---:|---:|
-| **boha** | **311,258** | **148,531** | **187,952** | **4.0 MB** |
-| wrk 4.1.0 | 251,234 | 134,225 | 180,908 | 5.7 MB |
-| ab 2.3 | 189,044 | 123,085 | 103,849 | 65 MB |
-| oha 1.17.0 | 181,148 | 140,036 | 160,475 | 258 MB |
-| bombardier 1.2.6 | 175,804 | 133,826 | 165,863 | 9.1 MB |
-| hey | 45,483 | 41,821 | 43,870 | 90 MB |
-| k6 1.4.0 | 28,761 | 23,098 | 27,231 | 97 MB |
+| **boha** | **384,480** | **198,656** | **251,375** | **4.5 MB** |
+| wrk 4.1.0 | 263,287 | 136,102 | 182,934 | 5.7 MB |
+| ab 2.3 | 186,939 | 128,106 | 108,328 | 64.7 MB |
+| oha 1.17.0 | 184,220 | 144,692 | 138,286 | 275.0 MB |
+| bombardier 1.2.6 | 176,764 | 138,163 | 172,367 | 9.1 MB |
+| hey | 47,366 | 43,593 | 46,253 | 92.5 MB |
+| k6 1.4.0 | 28,957 | 24,173 | 27,744 | 95.8 MB |
 
-**boha and wrk are level on speed.** In longer head-to-head rounds the gap was small enough to be luck: boha won
-10 of 25 on the 2-byte page and 10 of 15 on the 10 KB page. boha is ahead of the other five here and used the least
-memory of all seven. k6 runs test scripts, so it does more work for each request. These runs are from a different
-session than the oha tables, so the numbers differ a little.
+Medians of 5 rounds of 5 seconds, with 50 connections. Memory is from the first test. k6 runs test scripts, so it
+does more work for each request.
 
-### Response times
+### Head-to-head rounds
 
-At a steady 20,000 requests per second, the typical range over three 4-second runs each:
+The two run in turns, and who goes first swaps every round. Each set of rounds was run once with the final
+program, and nothing was left out.
+
+| Test | Rival | boha | Rival's speed | Difference | Rounds boha won |
+|---|---|---:|---:|---:|---:|
+| HTTP, 2-byte page | wrk | **447,432** | 260,707 | +72% | 24 of 25 |
+| HTTP, 10 KB page | wrk | **203,784** | 135,937 | +50% | 15 of 15 |
+| HTTPS, 2-byte page | wrk | **239,404** | 175,779 | +36% | 15 of 15 |
+| HTTPS, 10 KB page | wrk | **123,447** | 92,277 | +34% | 15 of 15 |
+| HTTP, 2-byte page | oha | **451,511** | 180,907 | +150% | 15 of 15 |
+| HTTP, 10 KB page | oha | **211,013** | 143,944 | +47% | 15 of 15 |
+| HTTPS, 2-byte page | oha | **250,231** | 136,920 | +83% | 15 of 15 |
+| HTTP, new connection every time | oha | **65,046** | 51,147 | +27% | 15 of 15 |
+| HTTPS, new connection every time | oha | **5,938** | 4,064 | +46% | 15 of 15 |
+
+In the last row, both tools do the full HTTPS handshake. If the server lets oha reuse earlier sessions, which skips
+most of that work, boha is ahead by 5% and won 13 of 15.
+
+### Where boha is not faster
+
+The big lead over wrk needs two things: the server runs on the same computer, and it uses more than one process.
+Without them, the two are about level:
+
+| Test | boha | wrk | Rounds boha won |
+|---|---:|---:|---:|
+| Server reached by the computer's network address, not `localhost` | 267,290 | 257,654 | 10 of 15 |
+| Server with a single process | 189,419 | 213,933 | 5 of 15 |
+
+Neither result is clear enough to rule out luck. We have not measured over a real network.
+
+### Memory and response times
 
 | | boha | oha |
 |---|---:|---:|
-| Half of requests finish within | **0.036 to 0.038 ms** | 0.100 to 0.107 ms |
-| 99% finish within | **0.09 to 0.10 ms** | 0.27 to 0.32 ms |
+| Memory after 10 million requests | **4.5 MB** | 2,181.9 MB |
+| Half of requests finish within | **0.036 to 0.037 ms** | 0.097 to 0.106 ms |
+| 99% finish within | **0.087 to 0.092 ms** | 0.261 to 0.310 ms |
 
-At full speed the slowest 1% is a mixed picture. boha was better in some tests (1.9 ms against 3.0 ms at
-1 million requests) and worse in others (4.0 ms against 0.5 ms on the Python server). Many of the delays
-are about 4 ms, this kernel's scheduler step, so the likely cause is busy threads sharing two CPU cores.
+The times are at a steady 20,000 requests per second: the range over 5 rounds of 4 seconds.
 
-**How it was measured:** 2-core Linux VM (Intel Xeon 2.30 GHz), with the server on the same machine. The
-server is nginx unless named. Runs alternate between the two tools and the numbers are medians of 7
-or more, except the 10-million rows, which are one run each. There are 50 connections, or 20 for the Python server.
-Speed on a shared VM moves around between runs, so please rerun it on your own hardware. Memory barely moves.
+**How it was measured:** a 2-core Linux VM (Intel Xeon, 2.30 GHz), with nginx on the same machine using two
+processes. oha is its fastest official build. Speed on a shared VM moves around, so your numbers will differ.
 
-Live charts cost speed in both tools: about 12% for boha and 14% for oha in our test. Add `--no-tui` when you want
-the highest numbers.
+## How it works
 
-## The problem
+**1. Count, don't remember.** oha keeps a record of every request until the end, so its memory grows with the test.
+boha drops each response time into a fixed table of 7,424 buckets and forgets it. Percentiles come out within about
+0.8% of the exact value, and the table is the same size after 10 requests or 10 billion.
 
-Load testers answer one question: how much traffic can this server take?
+**2. Keep each connection on the CPU that serves it.** This is where the lead over wrk comes from. When a request
+crosses from one CPU to another, waking the other CPU can cost more than the request itself. So each thread stays on
+one CPU, and idle connections move between threads until every thread holds the ones that its own CPU serves. That
+slows some servers down, so boha tries both ways at the start, measures them, and keeps the faster one.
 
-oha is a great one, but it keeps a record of every successful request until the end of the run. That
-makes its memory grow with the test: about 290 MB at 1 million requests, and 1.8 GB at 10 million. On
-a small server or in CI, a long test can run out of memory before it finishes.
+**3. Know when to stay awake.** If boha slept between replies, the server would spend its time waking it up. So it
+watches for a moment first, and lets anyone else who needs the CPU go ahead.
 
-## How we fixed it, and why it works
+**4. Let one counter be the schedule.** With a rate limit, request number `i` is due at `i / rate` seconds. Threads
+take the next number from a shared counter, so there is no queue to fill up.
 
-**1. Count, don't remember.** A report needs percentiles, not every single time. boha drops each time into
-a fixed table of 7,424 buckets per thread and forgets it. Percentiles come out within about 0.8% of the
-exact value, and the fastest, slowest and average stay exact. The table is the same size after 10 requests
-or 10 billion.
+**5. Do little per request.** The request is built once and its bytes are reused. Reply bodies are counted and
+thrown away as they arrive.
 
-**2. Do almost nothing per request.** The request is built once and the same bytes are reused. Reply bodies
-are counted and thrown away as they arrive. Every reply that is waiting is read and timed before the next
-requests go out.
-
-**3. Let one counter be the schedule.** With a rate limit, request number `i` is due at `i / rate` seconds.
-Threads take the next number from a shared counter, so there is no queue to fill up.
-
-**4. Know when to stay awake.** This was the hardest bug. The first versions made some servers look *half* as
-fast as they really are.
-
-- **First guess:** requests should go out in groups. We changed that, and it made no difference.
-- **Real cause:** boha went to sleep between replies, so the server had to spend time waking it, over and
-  over.
-- **Fix:** keep looking for replies for a moment before sleeping. The wait grows up to 200 microseconds while
-  replies come quickly, and shrinks to 4 when they don't. Between looks, boha offers its CPU core to anyone
-  who needs it, which is often the server.
-
-| Test | First version | Now |
-|---|---:|---:|
-| Python asyncio server | 49,757 | **134,780** |
-| nginx, 10 KB page | 119,738 | **142,895** |
-
-**5. Share warm buffers.** Each connection used to own its read buffer, and 50 of them spill out of the CPU's
-fastest memory. Now each thread has one, and a connection keeps it only when a reply is half read.
-
-**6. Don't redo identical HTTPS work.** boha used to lose at opening HTTPS connections. Profiling showed that
-most of its own time went on checking signatures, so we changed Blood's `tls` package in two ways:
-
-- **Remember a verified certificate chain.** If the server sends exactly the same bytes within an hour, only
-  the search for a trusted issuer is skipped. The name, the dates and the server's proof that it holds the
-  key are still checked on every connection.
-- **Precompute for a repeated key.** After 64 connections, boha builds tables for the server's public key,
-  and the rest of the signature checks take far fewer steps.
+**6. Don't repeat identical HTTPS work.** We changed Blood's `tls` package in two ways. If a server sends exactly
+the same certificates again within an hour, only the search for a trusted issuer is skipped: the name, the dates and
+the server's proof that it holds the key are still checked every time. And after 64 connections with the same key,
+boha prepares tables that make checking its signatures much quicker.
 
 ## Does it count correctly?
 
-A fast tool that miscounts is useless, so each option was run beside oha against servers that count
-requests, check every byte, and misbehave on purpose.
+A fast tool that miscounts is useless, so boha was run against servers that count requests, check every byte and
+misbehave on purpose.
 
-- The counts matched when servers sent replies in pieces, dropped connections, or closed after every reply.
+- nginx counted exactly the same 12 million requests as boha, on exactly 50 connections each run.
+- The counts matched oha's when servers sent replies in pieces, dropped connections or closed after every reply.
 - 5 MB uploads arrived intact over HTTP and HTTPS.
-- When a server froze for a second, `--latency-correction` showed the stall just as oha does (a
-  99th-percentile time of 967 ms against 965 ms).
-- Untrusted, expired and wrong-name certificates are refused, even when a server swaps one in after 300 good
-  connections.
-- The changed TLS package passes all 564 of Blood's own TLS tests. The new signature check also gives the
-  right answer on all 484 [Wycheproof](https://github.com/C2SP/wycheproof) P-256 cases, a collection built to
-  break signature checkers.
-- When a page forwards to another site, boha doesn't pass your login or cookies along.
-- Pointed at a server that isn't really HTTPS, boha sent no part of the request in the clear.
+- When a server froze for a second, `--latency-correction` showed the stall just as oha does.
+- Untrusted and wrong-name certificates are refused, even when a server swaps one in after 300 good connections.
+- 135,000 broken, random or endless replies caused no crash, no lost count and no memory error.
+- Builds that check every memory access, and every access shared between threads, found nothing wrong.
+- The changed `tls` package passes Blood's own 564 TLS tests and all 484
+  [Wycheproof](https://github.com/C2SP/wycheproof) P-256 cases, a collection built to break signature checkers.
 
 ## Use it
 
-You need Blood 0.0.26 and Clang 16 or later. `boha-linux-x64` is a ready-made Linux program.
+`boha-linux-x64` is a ready-made Linux program. To build boha yourself, you need Blood 0.0.26 and Clang 16 or later.
 
 ```sh
 git clone https://github.com/SaddexRnx/Boha && cd Boha
@@ -241,60 +177,59 @@ blood build boha.main -o boha
 
 ## Good to know before you use it
 
-**Safety first:** don't send real passwords or keys through boha. Its HTTPS code comes from Blood, which is
-still experimental, and we changed parts of it. No security expert has checked either.
+**Safety first:** use fake data. Don't send real passwords or keys through boha. Its HTTPS code comes from Blood,
+which is still experimental, and we changed parts of it. It passes the tests above, but no independent security
+expert has checked it.
 
-We also attacked boha with servers that send broken, random or endless replies: 135,000 of them, on a build that
-checks every memory access. It never crashed, never lost count and had no memory errors. That covers bugs in reading
-replies. It can't replace an expert review of the encryption.
-
-| Not supported yet | What it means for you |
+| Not there yet | What it means for you |
 |---|---|
-| Older HTTPS (TLS 1.2) | Sites that don't support the newer TLS 1.3 can't be tested |
+| Older HTTPS (TLS 1.2) | Sites without the newer TLS 1.3 can't be tested |
 | HTTP/2 and HTTP/3 | Sites are tested over HTTP/1.1, which nearly all of them accept |
 | Bursts | You can set a steady rate, but not waves of traffic |
 | Skipping certificate checks | For your own test server, pass its certificate with `--cacert` |
 | Reusing HTTPS sessions | Every new connection does the full handshake, like a first-time visitor |
-| Windows | Not tested. Speed has only been measured on Linux |
+| Windows and macOS | Windows is not tested. An earlier version passed its tests on macOS, but this one has only run on Linux |
 
-oha does more, so use it if you need these. That is also part of why boha's program is smaller (2.0 MB against
-11.9 MB).
+oha does more than boha, so use it if you need these.
 
 **Comparing numbers with oha's own output?** boha's `requestsPerSec` counts only finished requests, while oha's
 also counts failed ones. boha's JSON has oha's main sections, not all of them.
 
-## What we used
-
-- **[Blood](https://github.com/anomalyco/blood) 0.0.26:** the language, its standard library and a changed
-  copy of its `tls` package (MIT). No C code of our own, just one direct system call, `sched_yield`.
-- **[oha](https://github.com/hatoo/oha) 1.17.0:** the original, and the yardstick.
-- **nginx and Python:** the test servers.
+## Read the code
 
 | File | What's in it |
 |---|---|
-| `engine.blood` | Connections, threads, schedule and timeouts |
-| `live.blood` | The live charts |
-| `wire.blood` | Reads HTTP replies |
+| `main.blood` | The options, and starting a run |
+| `request.blood` | Addresses, the bytes of a request, and redirects |
+| `engine.blood` | The plan, the schedule and adding up the results |
+| `worker.blood` | One thread and the loop that keeps its connections busy |
+| `conn.blood` | One connection, from dialling to the end of the reply |
+| `cpu.blood` | Keeping connections on the CPU that serves them |
+| `wire.blood` | Reading HTTP replies |
 | `secure.blood` | HTTPS |
-| `hist.blood` | The fixed-size table of times |
-| `main.blood` | Options, requests and reports |
+| `hist.blood` | The fixed table of response times |
+| `live.blood`, `report.blood` | The live screen, and the results |
 | `vendor/tls/` | Blood's TLS package with our changes, listed in `CHANGES.patch` |
+| `bench/` | Every test, and its results |
 | `docs/`, `site/` | The website |
-| `bench/` | Everything needed to repeat the tests |
 
-## Run the race yourself
+There is no C in boha. It calls four system functions directly: `sched_yield`, `sched_getaffinity`,
+`sched_setaffinity` and `getsockopt`.
 
-You need nginx, Python 3, OpenSSL and GNU `time`. Get oha from its
-[releases page](https://github.com/hatoo/oha/releases).
+## Run the tests yourself
+
+You need nginx, Python 3, OpenSSL, GNU `time`, and the tools you want to race.
 
 ```sh
-export BOHA=/path/to/boha OHA=/path/to/oha
-cd bench && sh setup.sh        # makes test certificates and starts nginx on ports 9300 and 9443
-python3 race.py '[[1000000,50,"http://127.0.0.1:9300/",7],[500000,50,"https://127.0.0.1:9443/",7]]'
-python3 duel.py '[[300000,50,"http://127.0.0.1:9300/10k",15]]'   # head-to-head rounds
-python3 check_options.py       # timed runs, rates, timeouts and frozen servers
-python3 check_https.py         # HTTPS, headers and uploads
-python3 check_swap.py          # certificates swapped mid-run
+cd bench && sh setup.sh                              # makes test certificates and starts nginx
+python3 race.py 5 http://127.0.0.1:9300/             # every tool, 5 rounds
+python3 duel.py wrk 25 http://127.0.0.1:9300/        # head-to-head rounds against one
+python3 details.py                                   # memory, response times and new connections
+python3 attack.py 20000                              # broken and hostile servers
+python3 check_options.py                             # timed runs, rates, timeouts and frozen servers
+python3 check_https.py                               # HTTPS, headers and uploads
+python3 check_swap.py                                # certificates swapped mid-run
+python3 record.py && python3 film.py                 # the race video
 sh setup.sh stop
 ```
 

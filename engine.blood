@@ -1,20 +1,12 @@
-/// The load engine: each thread owns a poller and a share of the connections, and all of them
-/// draw requests from one shared counter. Under a rate limit, request `i` is due `i / rate`
-/// seconds in, so the counter is the whole schedule and nothing is ever queued.
+/// The load engine. Every thread has its own connections, and all of them draw requests from one
+/// shared counter. Under a rate limit, request `i` is due `i / rate` seconds in, so the counter is
+/// the whole schedule and nothing is ever queued.
 namespace boha
 
-priv const READ_CHUNK: u64 = 16384
-priv const QUICK_NS: u64 = 15000
-priv const SPIN_MIN_NS: u64 = 4000
-priv const SPIN_MAX_NS: u64 = 200000
+/// A time that never comes.
 pub const NEVER: u64 = 18446744073709551615
 
-/// How to speak TLS to the server.
-pub struct Secure {
-    pub name: tls.ServerName
-    pub roots: std.sync.Shared<tls.TrustStore>
-}
-
+/// What to send, where, and for how long.
 pub struct Plan {
     pub addr: std.sys.SocketAddr
     /// The exact bytes of one request.
@@ -43,15 +35,22 @@ pub struct Plan {
     pub correct: bool = false
 }
 
-/// What every thread shares: the plan, and when it started and must stop.
-priv struct Clocked {
+/// What the threads of a run share.
+priv struct Run {
     priv plan: Plan
+    priv threads: u64
     priv begin: u64
     priv deadline: u64
+    /// How many requests have been claimed so far.
+    priv claimed: std.sync.Atomic<u64>
+    priv board: std.sync.Mutex<Board>
+    priv exchange: std.sync.Mutex<Exchange>
 }
 
+/// What came back.
 pub struct Tally {
     pub hist: Hist
+    /// How many replies had each status code.
     pub status: Vec<u64>
     pub bytes: u64 = 0
     pub connect_errors: u64 = 0
@@ -88,51 +87,28 @@ priv fn tally_merge(mut into: Tally, from: Tally) {
     into.io_errors += from.io_errors
     into.bad_errors += from.bad_errors
     into.timeout_errors += from.timeout_errors
-    into.cut_off += from.cut_off
     into.tls_errors += from.tls_errors
+    into.cut_off += from.cut_off
     if into.redirect.is_empty() { into.redirect = from.redirect.clone() }
     if into.tls_note.is_empty() { into.tls_note = from.tls_note.clone() }
 }
 
-/// The one system call the standard library does not offer.
-shareable extern service Sched { fn yield_now() -> i32 = "sched_yield" }
-
-priv struct Conn {
-    /// Reply bytes not yet used, decrypted.
-    priv rx: std.bytes.Bytes
-    priv link: Link
-    /// Encrypted bytes in, not yet opened, and out, not yet sent. Empty without TLS.
-    priv wire: std.bytes.Bytes
-    priv out: std.bytes.Bytes
-    priv reply: Reply
-    /// When the clock for this request started.
-    priv started: u64 = 0
-    /// When this request really began, whatever `started` says.
-    priv began: u64 = 0
-    priv expires: u64 = NEVER
-    /// How much of what is going out, the request or `out`, has gone.
-    priv sent: u64 = 0
-    priv busy: bool = false
-    priv connecting: bool = false
-    /// Whether the socket in this slot is finished and must be replaced before the next request.
-    priv stale: bool = true
-}
-
+/// `at` plus `span`, or `NEVER` when that is too far off to count.
 @inline
 priv fn add_time(at: u64, span: u64) -> u64 { if span > NEVER - at { NEVER } else { at + span } }
 
-/// When request `i` is due.
+/// When request `i` is due. Split in two so that the multiplication can't overflow.
 @inline
 priv fn due_at(begin: u64, i: u64, rate: u64) -> u64 {
     begin + i / rate * 1000000000 + i % rate * 1000000000 / rate
 }
 
 /// Claims one request and answers when it is due, or `None` when the run has no more to give.
-priv fn claim(run: Clocked, claimed: std.sync.Atomic<u64>, now: u64) -> Option<u64> {
+priv fn claim(run: Run, now: u64) -> Option<u64> {
     if now >= run.deadline { return .None }
-    // Checked first so idle connections never push the counter far past the end.
-    if claimed.load(.Relaxed) >= run.plan.requests { return .None }
-    let i: u64 = claimed.fetch_add(1, .Relaxed)
+    // Checked first so that idle connections never push the counter far past the end.
+    if run.claimed.load(.Relaxed) >= run.plan.requests { return .None }
+    let i: u64 = run.claimed.fetch_add(1, .Relaxed)
     if i >= run.plan.requests { return .None }
     if run.plan.rate == 0 { return .Some(now) }
     let due: u64 = due_at(run.begin, i, run.plan.rate)
@@ -140,560 +116,56 @@ priv fn claim(run: Clocked, claimed: std.sync.Atomic<u64>, now: u64) -> Option<u
     .Some(due)
 }
 
-@derive(Copy, std.Eq)
-priv enum Sent {
-    All
-    Part
-    Broken
-}
+/// Thread `t`'s part of `conns`.
+priv fn share_of(conns: u64, threads: u64, t: u64) -> u64 { conns / threads + (if t < conns % threads { 1u64 } else { 0u64 }) }
 
-priv fn push_bytes_out(fd: std.os.Fd, tx: std.bytes.Bytes, mut sent: u64) -> Sent needs { std.sys.Net } {
-    while sent < tx.len() {
-        match (try std.sys.Net.send_from(fd, tx, sent)) {
-            .Ok(n) => {
-                if n == 0 { return .Part }
-                sent += n
-            }
-            .Err(err) => {
-                if err.is_interrupted() { continue }
-                return if err.kind is .WouldBlock { .Part } else { .Broken }
-            }
-        }
-    }
-    .All
-}
-
-/// Sends what is waiting to go: the shared request bytes, or this connection's encrypted ones.
-priv fn push_out(fd: std.os.Fd, tx: std.bytes.Bytes, mut conn: Conn) -> Sent needs { std.sys.Net } {
-    if conn.link is .Plain { return push_bytes_out(fd, tx, mut conn.sent) }
-    let how: Sent = push_bytes_out(fd, conn.out, mut conn.sent)
-    if how == .All {
-        conn.out.clear()
-        conn.sent = 0
-    }
-    how
-}
-
-@inline
-priv fn unsent(conn: Conn, tx: std.bytes.Bytes) -> bool {
-    if conn.link is .Plain { conn.sent < tx.len() } else { conn.out.len() > 0 }
-}
-
-/// Sends, asking the poller to say when there is room if not all of it went. `conn.busy` is false
-/// afterwards if the socket broke.
-priv fn flush(tx: std.bytes.Bytes, slot: u64, fd: std.os.Fd, mut conn: Conn, mut poller: std.sys.Poller, mut out: Tally)
-    needs { std.sys.Net, std.sys.Poll }
-{
-    match push_out(fd, tx, mut conn) {
-        .All => ()
-        .Part => {
-            std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable).with(.Writable)) ?? ()
-        }
-        .Broken => {
-            conn.stale = true
-            if conn.busy {
-                conn.busy = false
-                out.io_errors += 1
-            }
-        }
-    }
-}
-
-priv fn tls_failed(fd: std.os.Fd, err: tls.Error, mut conn: Conn, mut out: Tally) needs { std.sys.Net } {
-    // Best effort: `out` may hold the alert that tells the server why. Only ever `out`: a failed
-    // handshake leaves no link, and the request itself must not go out unencrypted.
-    let _ = push_bytes_out(fd, conn.out, mut conn.sent)
-    conn.out.clear()
-    conn.stale = true
-    if !conn.busy { return }
-    conn.busy = false
-    out.tls_errors += 1
-    if out.tls_note.is_empty() { out.tls_note = tls_text(err) }
-}
-
-/// Sends the request on a ready connection, encrypting it first under TLS.
-priv fn send_request(tx: std.bytes.Bytes, slot: u64, fd: std.os.Fd, mut conn: Conn, mut poller: std.sys.Poller, mut out: Tally)
-    needs { std.sys.Net, std.sys.Poll }
-{
-    if (try link_seal(mut conn.link, tx.view_of(), mut conn.out)) is .Err(err) {
-        tls_failed(fd, err, mut conn, mut out)
-        return
-    }
-    flush(tx, slot, fd, mut conn, mut poller, mut out)
-}
-
-/// Steps the TLS handshake, and sends the request as soon as it is done.
-priv fn shake(tx: std.bytes.Bytes, slot: u64, fd: std.os.Fd, mut conn: Conn, mut poller: std.sys.Poller, mut out: Tally)
-    needs { std.sys.Net, std.sys.Poll }
-{
-    if (try link_shake(mut conn.link, mut conn.wire, mut conn.out)) is .Err(err) {
-        tls_failed(fd, err, mut conn, mut out)
-        return
-    }
-    if conn.link is .Open { .. } {
-        send_request(tx, slot, fd, mut conn, mut poller, mut out)
-    } else {
-        flush(tx, slot, fd, mut conn, mut poller, mut out)
-    }
-}
-
-/// The socket is connected: start TLS if there is any, or send straight away.
-priv fn on_ready(run: Clocked, client: Option<tls.Client>, tx: std.bytes.Bytes, slot: u64, fd: std.os.Fd, mut conn: Conn, mut poller: std.sys.Poller, mut out: Tally)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-{
-    let .Some(c) = client else {
-        send_request(tx, slot, fd, mut conn, mut poller, mut out)
-        return
-    }
-    let seed: [u8; 32] = [0; 32]
-    match (try std.sys.Random.bytes(32)) {
-        .Ok(raw) => { for i in 0u64..32 { seed[i] = raw[i] } }
-        .Err(_) => {
-            conn.stale = true
-            conn.busy = false
-            out.io_errors += 1
-            return
-        }
-    }
-    link_end(std.mem.replace<Link>(mut conn.link, .Shaking { hs: c.handshake(seed, std.sys.Clock.wall()) }))
-    shake(tx, slot, fd, mut conn, mut poller, mut out)
-}
-
-/// Begins a request on an idle slot, dialling first if its socket is spent. `conn.busy` is false
-/// afterwards if it already failed.
-priv fn begin_request(
-    run: Clocked,
-    client: Option<tls.Client>,
-    due: u64,
-    now: u64,
-    tx: std.bytes.Bytes,
-    slot: u64,
-    mut fd: std.os.Fd,
-    mut conn: Conn,
-    mut poller: std.sys.Poller,
-    mut out: Tally,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    conn.began = now
-    conn.started = if run.plan.correct { due } else { now }
-    conn.expires = add_time(now, run.plan.timeout_ns)
-    conn.rx.clear()
-    reply_reset(mut conn.reply, run.plan.no_body)
-    if conn.link is .Plain { conn.sent = 0 }
-    conn.busy = true
-    if conn.stale {
-        std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
-        let waiting: bool = false
-        let fresh: std.os.Fd = match (try std.sys.Net.connect_start(run.plan.addr)) {
-            .Ok(.Connected { fd: f }) => f
-            .Ok(.InProgress { fd: f }) => {
-                waiting = true
-                f
-            }
-            .Err(_) => {
-                conn.busy = false
-                out.connect_errors += 1
-                return
-            }
-        }
-        let old: std.os.Fd = std.mem.replace(mut fd, move fresh)
-        std.sys.Net.close_quiet(move old)
-        let want: std.sys.Interest = std.sys.Interest.of(if waiting { .Writable } else { .Readable })
-        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, want)) is .Err {
-            conn.busy = false
-            out.connect_errors += 1
-            return
-        }
-        conn.stale = false
-        link_end(std.mem.replace<Link>(mut conn.link, .Plain))
-        conn.wire.clear()
-        conn.out.clear()
-        conn.sent = 0
-        if waiting {
-            conn.connecting = true
-            conn.expires = std.num.min<u64>(conn.expires, add_time(now, run.plan.connect_timeout_ns))
-            return
-        }
-        on_ready(run, client, tx, slot, fd, mut conn, mut poller, mut out)
-        return
-    }
-    send_request(tx, slot, fd, mut conn, mut poller, mut out)
-}
-
-/// The dial in this slot has an answer: send, or give the request up.
-priv fn on_connected(run: Clocked, client: Option<tls.Client>, tx: std.bytes.Bytes, slot: u64, fd: std.os.Fd, mut conn: Conn, mut poller: std.sys.Poller, mut out: Tally)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-{
-    conn.connecting = false
-    conn.expires = add_time(conn.began, run.plan.timeout_ns)
-    let ready: bool = (try std.sys.Net.connect_finish(fd)) is .Ok
-        && (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Ok
-    if !ready {
-        conn.stale = true
-        conn.busy = false
-        out.connect_errors += 1
-        return
-    }
-    on_ready(run, client, tx, slot, fd, mut conn, mut poller, mut out)
-}
-
-priv fn finish(mut conn: Conn, mut out: Tally) needs { std.sys.Clock } {
-    let now: u64 = std.sys.Clock.now()
-    hist_add(mut out.hist, if now > conn.started { now - conn.started } else { 0 })
-    out.status[conn.reply.status] += 1
-    out.bytes += conn.reply.body
-    if conn.reply.location.len() > 0 && out.redirect.is_empty() { out.redirect = std.text.from_utf8(conn.reply.location.clone()) ?? "" }
-    conn.busy = false
-}
-
-/// Gives the bytes in `conn.rx` to the reply reader. `conn.busy` is false afterwards if the
-/// request ended.
-priv fn take_reply(mut conn: Conn, mut out: Tally) needs { std.sys.Clock } {
-    let used: u64 = 0
-    match reply_feed(mut conn.reply, conn.rx.view_of(), mut used) {
-        .More => conn.rx.consume(used)
-        .Done => {
-            // Bytes past the reply mean the stream can't be trusted for another one.
-            if conn.reply.close || used != conn.rx.len() { conn.stale = true }
-            finish(mut conn, mut out)
-        }
-        .Bad => {
-            conn.stale = true
-            out.bad_errors += 1
-            conn.busy = false
-        }
-    }
-}
-
-/// The server has nothing more to say. `clean` is whether it said so itself, so that a reply
-/// that runs until the end can be believed.
-priv fn on_end(clean: bool, mut conn: Conn, mut out: Tally) needs { std.sys.Clock } {
-    conn.stale = true
-    if !conn.busy { return }
-    if clean && conn.reply.phase == .UntilClose {
-        finish(mut conn, mut out)
-    } else {
-        out.closed_errors += 1
-        conn.busy = false
-    }
-}
-
-/// One thread's receive buffers. A connection borrows them while it reads and keeps them only if
-/// a reply is left half read, so the same few warm kilobytes serve every connection.
-priv struct Warm {
-    priv rx: std.bytes.Bytes
-    priv wire: std.bytes.Bytes
-}
-
-/// Reads with the thread's warm buffers standing in for the connection's empty ones.
-priv fn on_readable(tx: std.bytes.Bytes, slot: u64, fd: std.os.Fd, mut conn: Conn, mut warm: Warm, mut poller: std.sys.Poller, mut out: Tally)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
-    if conn.rx.len() == 0 { std.mem.swap(mut conn.rx, mut warm.rx) }
-    if conn.wire.len() == 0 { std.mem.swap(mut conn.wire, mut warm.wire) }
-    read_some(tx, slot, fd, mut conn, mut poller, mut out)
-    if !conn.busy { conn.rx.clear() }
-    if conn.rx.len() == 0 && conn.rx.cap() > warm.rx.cap() { std.mem.swap(mut conn.rx, mut warm.rx) }
-    if conn.wire.len() == 0 && conn.wire.cap() > warm.wire.cap() { std.mem.swap(mut conn.wire, mut warm.wire) }
-}
-
-/// Handles one readable socket. Afterwards `conn.busy` is false if its request ended. An idle
-/// TLS connection comes here too: servers send session tickets whenever they like.
-priv fn read_some(tx: std.bytes.Bytes, slot: u64, fd: std.os.Fd, mut conn: Conn, mut poller: std.sys.Poller, mut out: Tally)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
-    let plain: bool = conn.link is .Plain
-    let got = if plain { try std.sys.Net.recv_upto(fd, mut conn.rx, READ_CHUNK) } else { try std.sys.Net.recv_upto(fd, mut conn.wire, READ_CHUNK) }
-    match got {
-        .Ok(n) => {
-            if n == 0 {
-                on_end(plain, mut conn, mut out)
-                return
-            }
-        }
-        .Err(err) => {
-            if err.kind is .WouldBlock || err.is_interrupted() { return }
-            conn.stale = true
-            if conn.busy {
-                out.io_errors += 1
-                conn.busy = false
-            }
-            return
-        }
-    }
-    if plain {
-        take_reply(mut conn, mut out)
-        return
-    }
-    if conn.link is .Shaking { .. } {
-        shake(tx, slot, fd, mut conn, mut poller, mut out)
-        if !conn.busy { return }
-    }
-    loop {
-        match (try link_open(mut conn.link, mut conn.wire, mut conn.rx, mut conn.out)) {
-            .Ok(.NeedMore) => break
-            .Ok(.Handled) => ()
-            .Ok(.Data) => {
-                if conn.busy {
-                    take_reply(mut conn, mut out)
-                } else if conn.rx.len() > 0 {
-                    // A reply to nothing, or more than was promised.
-                    conn.stale = true
-                    return
-                }
-                if !conn.busy { conn.rx.clear() }
-                if conn.stale { return }
-            }
-            .Ok(.PeerClosed) => {
-                on_end(true, mut conn, mut out)
-                return
-            }
-            .Err(err) => {
-                tls_failed(fd, err, mut conn, mut out)
-                return
-            }
-        }
-    }
-    // Reading can owe the server an answer, such as a key update.
-    if conn.out.len() > 0 { flush(tx, slot, fd, mut conn, mut poller, mut out) }
-}
-
-priv fn run_thread(run: Clocked, me: u64, share: u64, claimed: std.sync.Atomic<u64>, board: std.sync.Mutex<Board>) -> Tally
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sched }
-{
-    let out: Tally = tally_new()
-    let poller: std.sys.Poller = match (try std.sys.Poll.open()) {
-        .Ok(p) => p
-        .Err(_) => return out
-    }
-    defer { std.sys.Poll.close(mut poller) ?? () }
-    let tx = std.bytes.Bytes.with_capacity(run.plan.request.len())
-    tx.push_bytes(run.plan.request.view_of())
-    let client: Option<tls.Client> = match run.plan.secure {
-        .Some(s) => .Some(tls.Client.from_shared(s.name.clone(), s.roots.share(), ["http/1.1"], []))
-        .None => .None
-    }
-    defer { if move client is .Some(c) { (move c).close() } }
-    let fds: Vec<std.os.Fd> = Vec.new()
-    defer { for fd in move fds { std.sys.Net.close_quiet(move fd) } }
-    let conns: Vec<Conn> = Vec.new()
-    defer { for c in move conns {
-            let Conn { link, .. } = move c
-            link_end(move link)
-        } }
-    let family: std.sys.IpFamily = match run.plan.addr {
-        .V4 { .. } => .V4
-        .V6 { .. } => .V6
-    }
-    for _ in 0..share {
-        // An unconnected socket holds the slot until its first request dials a real one.
-        match (try std.sys.Net.socket(family, .Stream)) {
-            .Ok(fd) => {
-                fds.push(move fd)
-                conns.push(Conn { rx: std.bytes.Bytes.new(), link: .Plain, wire: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), reply: Reply {} })
-            }
-            .Err(_) => break
-        }
-    }
-    let slots: u64 = conns.len()
-    if slots == 0 {
-        // Out of sockets: this thread's part of the run must still be accounted for.
-        while claim(run, claimed, std.sys.Clock.now()) is .Some { out.connect_errors += 1 }
-        return out
-    }
-    // Idle slots, longest idle first, as a ring.
-    let idle: Vec<u64> = Vec.with_capacity(slots)
-    for slot in 0..slots { idle.push(slot) }
-    let idle_at: u64 = 0
-    let idle_len: u64 = slots
-    // A claimed request that is not due yet.
-    let ticket: Option<u64> = .None
-    let spent: bool = false
-    // No request can expire sooner than this after it begins.
-    let shortest: u64 = std.num.min<u64>(run.plan.timeout_ns, run.plan.connect_timeout_ns)
-    let next_scan: u64 = add_time(std.sys.Clock.now(), shortest)
-    let share_at: u64 = if run.plan.live.is_empty() { NEVER } else { 0 }
-    let spin_ns: u64 = 20000
-    // Every reply waits for a whole TLS handshake, which is never quick.
-    let hopeless: bool = run.plan.one_shot && client is .Some
-    let warm = Warm { rx: std.bytes.Bytes.new(), wire: std.bytes.Bytes.new() }
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
-    loop {
-        // Send only after every waiting reply is read and timed, so sending to one connection
-        // never delays the clock on another, and the server gets its requests in groups.
-        let now: u64 = std.sys.Clock.now()
-        while idle_len > 0 && !spent {
-            if ticket is .None {
-                ticket = claim(run, claimed, now)
-                if ticket is .None {
-                    spent = true
-                    break
-                }
-            }
-            let due: u64 = ticket ?? now
-            if due > now { break }
-            ticket = .None
-            let slot: u64 = idle[idle_at]
-            idle_at = if idle_at + 1 == slots { 0 } else { idle_at + 1 }
-            idle_len -= 1
-            begin_request(run, client, due, now, tx, slot, mut fds[slot], mut conns[slot], mut poller, mut out)
-            if !conns[slot].busy {
-                idle[(idle_at + idle_len) % slots] = slot
-                idle_len += 1
-            }
-            now = std.sys.Clock.now()
-        }
-        if now >= share_at {
-            share_at = now + TICK_NS / 2
-            board.with { mut b =>
-                hist_copy(mut b.hists[me], out.hist)
-                b.errors[me] = tally_errors(out)
-            }
-        }
-        let live: u64 = slots - idle_len
-        if live == 0 && spent { break }
-        if now >= run.deadline {
-            // The ticket in hand can no longer be sent in time.
-            spent = true
-            ticket = .None
-            if !run.plan.drain {
-                out.cut_off += live
-                break
-            }
-            if live == 0 { break }
-        }
-        let wake: u64 = std.num.min<u64>(std.num.min<u64>(next_scan, share_at), ticket ?? NEVER)
-        if !spent { wake = std.num.min<u64>(wake, run.deadline) }
-        if spent && !run.plan.drain { wake = std.num.min<u64>(wake, run.deadline) }
-        let pause: Option<u64> = if wake == NEVER { .None } else { .Some(if wake > now { wake - now } else { 0 }) }
-        // At full speed, look again for a moment before sleeping: waking a sleeping client costs
-        // the server time, which would make it look slower than it is.
-        let awake_until: u64 = if run.plan.rate == 0 && !hopeless { now + spin_ns } else { 0 }
-        let n: u64 = 0
-        let broken: bool = false
-        loop {
-            let last: bool = awake_until == 0 || std.sys.Clock.now() >= awake_until
-            match (try std.sys.Poll.wait(mut poller, mut events, if last { pause } else { .Some(0) })) {
-                .Ok(k) => { n = k }
-                .Err(err) => { if !err.is_interrupted() { broken = true } }
-            }
-            if n > 0 || last || broken {
-                // Staying awake pays only when replies come quicker than waking up would cost.
-                // When they take longer, the time is better spent by the server.
-                if awake_until > 0 {
-                    let quick: bool = n > 0 && std.sys.Clock.now() - now < QUICK_NS
-                    spin_ns = if quick { std.num.min<u64>(spin_ns * 2, SPIN_MAX_NS) } else { std.num.max<u64>(spin_ns / 2, SPIN_MIN_NS) }
-                }
-                break
-            }
-            // The server may be waiting for this very core.
-            let _ = Sched.yield_now()
-        }
-        if broken {
-            out.io_errors += live
-            break
-        }
-        for i in 0..n {
-            let ev: std.sys.PollEvent = events[i]
-            let slot: u64 = ev.token.raw
-            if !conns[slot].busy {
-                if !(conns[slot].link is .Plain) && !conns[slot].stale {
-                    on_readable(tx, slot, fds[slot], mut conns[slot], mut warm, mut poller, mut out)
-                    if !conns[slot].stale { continue }
-                }
-                // Without TLS an idle socket only reports the server hanging up. Stop hearing it.
-                std.sys.Poll.deregister_fd(mut poller, fds[slot].borrow()) ?? ()
-                conns[slot].stale = true
-                continue
-            }
-            if conns[slot].connecting {
-                on_connected(run, client, tx, slot, fds[slot], mut conns[slot], mut poller, mut out)
-            } else {
-                if ev.writable && unsent(conns[slot], tx) {
-                    // A broken send shows up as a readable error next.
-                    if push_out(fds[slot], tx, mut conns[slot]) == .All {
-                        std.sys.Poll.modify_fd(mut poller, fds[slot].borrow(), ev.token, std.sys.Interest.of(.Readable)) ?? ()
-                    }
-                }
-                if ev.readable || ev.hangup || ev.error { on_readable(tx, slot, fds[slot], mut conns[slot], mut warm, mut poller, mut out) }
-                // Answered before the request was fully sent: the rest would corrupt the next one.
-                if !conns[slot].busy && (run.plan.one_shot || unsent(conns[slot], tx)) { conns[slot].stale = true }
-            }
-            if !conns[slot].busy {
-                idle[(idle_at + idle_len) % slots] = slot
-                idle_len += 1
-            }
-        }
-        let after: u64 = if next_scan == NEVER { 0 } else { std.sys.Clock.now() }
-        if after >= next_scan {
-            next_scan = add_time(after, shortest)
-            for slot in 0..slots {
-                if !conns[slot].busy { continue }
-                if conns[slot].expires > after {
-                    next_scan = std.num.min<u64>(next_scan, conns[slot].expires)
-                    continue
-                }
-                out.timeout_errors += 1
-                conns[slot].busy = false
-                conns[slot].connecting = false
-                conns[slot].stale = true
-                idle[(idle_at + idle_len) % slots] = slot
-                idle_len += 1
-            }
-        }
-    }
-    out
-}
-
-/// Runs the whole plan and merges what every thread saw.
+/// Runs the whole plan and adds up what every thread saw.
 pub fn run_plan(move plan: Plan) -> Report
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Sched }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Kernel }
 {
-    let conns: u64 = std.num.min<u64>(plan.conns, plan.requests)
-    let threads: u64 = std.num.max<u64>(1, std.num.min<u64>(plan.threads, conns))
-    let claimed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let p: Plan = move plan
+    p.conns = std.num.min<u64>(p.conns, p.requests)
+    let threads: u64 = std.num.max<u64>(1, std.num.min<u64>(p.threads, p.conns))
+    let exchange: Exchange = exchange_new(p, threads)
+    let cpus: Vec<Option<u64>> = []
+    for t in 0..threads { cpus.push(if t < exchange.cpus.len() { .Some(exchange.cpus[t]) } else { .None }) }
     let begin: u64 = std.sys.Clock.now()
-    let deadline: u64 = add_time(begin, plan.duration_ns)
-    let run = Clocked { plan: move plan, begin, deadline }
-    let board: std.sync.Mutex<Board> = std.sync.Mutex.new(board_new(threads))
+    let deadline: u64 = add_time(begin, p.duration_ns)
+    let run = Run {
+        plan: move p, threads, begin, deadline,
+        claimed: std.sync.Atomic.new(0u64), board: std.sync.Mutex.new(board_new(threads)), exchange: std.sync.Mutex.new(move exchange),
+    }
     let over = std.sync.WaitFlag.new()
     let ended: u64 = begin
     let total: Tally = scope {
         let screen: Option<std.tasks.Task<(), std.tasks.NoError>> = if run.plan.live.is_empty() {
             .None
         } else {
-            .Some(fork { show_live(run.plan.live, run.plan.requests, run.plan.duration_ns, begin, board, over) })
+            .Some(fork { show_live(run.plan.live, run.plan.requests, run.plan.duration_ns, begin, run.board, over) })
         }
         let jobs: Vec<std.tasks.Task<Tally, std.tasks.NoError>> = Vec.new()
-        for t in 1..threads {
-            let share: u64 = conns / threads + (if t < conns % threads { 1u64 } else { 0u64 })
-            jobs.push(fork { run_thread(run, t, share, claimed, board) })
-        }
-        let first: u64 = conns / threads + (if conns % threads > 0 { 1u64 } else { 0u64 })
-        let sum: Tally = run_thread(run, 0, first, claimed, board)
+        for t in 1..threads { jobs.push(fork { run_thread(run, t, cpus[t]) }) }
+        let sum: Tally = run_thread(run, 0, cpus[0])
         for job in move jobs {
             let part: Tally = job.join_ok()
             tally_merge(mut sum, part)
         }
         ended = std.sys.Clock.now()
-        board.with { mut b =>
-            for t in 1..threads { hist_copy(mut b.hists[t], hist_new()); b.errors[t] = 0 }
-            hist_copy(mut b.hists[0], sum.hist)
-            b.errors[0] = tally_errors(sum)
-        }
+        board_finish(run.board, sum)
         over.notify_all()
         if move screen is .Some(job) { job.join_ok() }
         sum
     }
-    let _ = std.sync.Mutex.into_inner(move board)
     std.sync.WaitFlag.close(move over)
-    let elapsed_ns: u64 = ended - begin
-    let Clocked { plan: done, .. } = move run
+    let Run { plan: done, board, exchange: left, .. } = move run
+    let _ = std.sync.Mutex.into_inner(move board)
+    exchange_close(std.sync.Mutex.into_inner(move left))
     let Plan { secure, .. } = move done
     if move secure is .Some(s) {
         let Secure { roots, .. } = move s
         std.sync.Shared.release(move roots)
     }
-    Report { tally: move total, elapsed_ns }
+    Report { tally: move total, elapsed_ns: ended - begin }
 }
 
 test "the schedule keeps to its rate and never overflows" {
@@ -702,4 +174,14 @@ test "the schedule keeps to its rate and never overflows" {
     assert due_at(0, 1, 3) == 333333333
     assert due_at(0, 1000000000000, 1000000) == 1000000000000000
     assert add_time(10, NEVER) == NEVER && add_time(10, 5) == 15
+}
+
+test "every connection belongs to one thread" {
+    for conns in 1u64..70 {
+        for threads in 1u64..9 {
+            let sum: u64 = 0
+            for t in 0..threads { sum += share_of(conns, threads, t) }
+            assert sum == conns
+        }
+    }
 }

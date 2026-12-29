@@ -1,13 +1,33 @@
-"""Head-to-head rounds, order swapped each time: who wins, by how much, and could it be luck?"""
-import sys,json,statistics as st
+"""Head-to-head rounds between boha and one rival.
+
+    python3 duel.py RIVAL ROUNDS URL [CONNECTIONS]
+
+Who goes first swaps every round. "Luck" is the chance of a result at least this one-sided if the
+two were really equal (a two-sided sign test).
+"""
+
+import statistics
+import sys
 from math import comb
-from race import run
-def duel(n,c,url,rounds,*x):
-    d={"boha":[],"oha":[]}
-    for i in range(rounds):
-        for t in (("boha","oha") if i%2==0 else ("oha","boha")): d[t].append(run(t,n,c,url,x))
-    b=[r["rps"] for r in d["boha"]]; o=[r["rps"] for r in d["oha"]]; w=sum(p>q for p,q in zip(b,o))
-    luck=min(1,2*sum(comb(rounds,k) for k in range(max(w,rounds-w),rounds+1))/2**rounds)
-    print(f"{url} {' '.join(x)}: boha {st.median(b):.0f} oha {st.median(o):.0f} ({100*(st.median(b)/st.median(o)-1):+.0f}%) boha won {w}/{rounds} rounds, chance of luck {luck:.2g}; cpu {st.median(r['cpu'] for r in d['boha']):.2f}s vs {st.median(r['cpu'] for r in d['oha']):.2f}s",flush=True)
-if __name__=="__main__":
-    for a in json.loads(sys.argv[1]): duel(*a)
+
+from tools import run
+
+rival, rounds, url = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+conns = int(sys.argv[4]) if len(sys.argv) > 4 else 50
+
+ours, theirs = [], []
+for i in range(rounds):
+    for tool in ("boha", rival) if i % 2 else (rival, "boha"):
+        speed, _ = run(tool, url, conns, seconds=3)
+        (ours if tool == "boha" else theirs).append(speed)
+    print(
+        f"  round {i + 1:2}: boha {ours[-1]:9,.0f}   {rival} {theirs[-1]:9,.0f}   {'boha' if ours[-1] > theirs[-1] else rival}",
+        flush=True,
+    )
+
+won = sum(a > b for a, b in zip(ours, theirs))
+luck = min(1, 2 * sum(comb(rounds, k) for k in range(max(won, rounds - won), rounds + 1)) / 2**rounds)
+a, b = statistics.median(ours), statistics.median(theirs)
+print(
+    f"{url}, {conns} connections: boha {a:,.0f}, {rival} {b:,.0f} ({100 * (a / b - 1):+.0f}%). boha won {won} of {rounds}, luck {luck:.2g}"
+)

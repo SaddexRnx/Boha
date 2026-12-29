@@ -1,6 +1,9 @@
 /// boha: a small HTTP load tester. An independent rebuild of the core of oha (MIT, (c) hatoo).
 namespace boha
 
+/// Keep in step with `package.blood`.
+priv const VERSION: str = "0.1.0"
+
 @derive(cli.Command)
 @cli.Command(name: "boha")
 pub struct Options {
@@ -46,81 +49,8 @@ pub struct Options {
     url: str,
 }
 
+/// Something the person running boha got wrong, in words.
 pub struct Usage { pub message: str }
-
-pub struct Target {
-    pub host: str
-    pub port: u16
-    pub secure: bool
-    /// What the Host header says.
-    pub shown: str
-    /// Path and query, as the request line has them.
-    pub path: str
-}
-
-/// Splits `text` into what to dial and what to ask for.
-pub fn target_of(text: str) -> Target fails { Usage } {
-    let u: std.url.Url = std.url.parse(text) catch { _ => fail Usage { message: "not a valid address: $text" } }
-    if u.scheme != "http" && u.scheme != "https" { fail Usage { message: "only http:// and https:// addresses work, not ${u.scheme}://" } }
-    if u.host.is_empty() { fail Usage { message: "the address has no host" } }
-    if !u.userinfo.is_empty() { fail Usage { message: "put the login in a header (-H 'Authorization: ...'), not in the address" } }
-    let secure: bool = u.scheme == "https"
-    let path: str = u.path.clone()
-    if u.query is .Some(q) { path.push("?$q") }
-    // `u.port` is already `None` for the scheme's own port.
-    let shown: str = if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() }
-    Target { host: u.host.replace("[", "").replace("]", ""), port: u.port ?? (if secure { 443 } else { 80 }), secure, shown, path }
-}
-
-/// Whether `text` is an RFC 9110 token, as methods and header names must be.
-priv fn is_token(text: str) -> bool {
-    if text.is_empty() { return false }
-    for b in std.bytes.of_str(text) {
-        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-            || b == '-' || b == '_' || b == '.' || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
-            || b == '*' || b == '+' || b == '^' || b == '|' || b == '~' || b == '`' || b == '\''
-        if !ok { return false }
-    }
-    true
-}
-
-/// Builds the exact bytes of one request. A header the caller gives replaces the usual one.
-pub fn request_of(t: Target, method: str, headers: Vec<str>, body: Option<Vec<u8>>, one_shot: bool) -> Vec<u8> fails { Usage } {
-    if !is_token(method) || method == "CONNECT" { fail Usage { message: "not a method boha can send: $method" } }
-    let rest: str = ""
-    let given: Vec<str> = []
-    for h in headers {
-        let colon: u64 = h.find(":") catch { _ => fail Usage { message: "a header needs a colon, such as 'Accept: text/html': $h" } }
-        let written: str = h[0..colon].clone()
-        let name: str = std.text.ascii_lower_str(written)
-        let after: str = h[colon + 1..h.len()].clone()
-        let value: str = after.trim().clone()
-        if !is_token(name) { fail Usage { message: "not a header name: $h" } }
-        for b in std.bytes.of_str(value) {
-            if (b < ' ' && b != '\t') || b == 127 { fail Usage { message: "a header can't contain line breaks or control characters: $name" } }
-        }
-        if name == "content-length" || name == "transfer-encoding" || name == "connection" {
-            fail Usage { message: "boha sets $name itself" }
-        }
-        rest.push("$written: $value\r\n")
-        given.push(name.clone())
-    }
-    let s: str = "$method ${t.path} HTTP/1.1\r\n"
-    for (name, value) in [("Host", t.shown.clone()), ("Accept", "*/*"), ("User-Agent", "boha/0.3")] {
-        if !given.contains(std.text.ascii_lower_str(name)) { s.push("$name: $value\r\n") }
-    }
-    s.push(rest)
-    if one_shot { s.push("Connection: close\r\n") }
-    if body is .Some(b) {
-        s.push("Content-Length: ${b.len()}\r\n")
-    } else if method == "POST" || method == "PUT" || method == "PATCH" {
-        s.push("Content-Length: 0\r\n")
-    }
-    s.push("\r\n")
-    let raw: Vec<u8> = std.bytes.of_str(s)
-    if body is .Some(b) { raw.push_bytes(b.view_of()) }
-    raw
-}
 
 /// Reads `10s`, `500ms`, `3m` or `1h` as nanoseconds; empty text is `NEVER`.
 pub fn span_of(text: str) -> u64 fails { Usage } {
@@ -145,135 +75,38 @@ pub fn span_of(text: str) -> u64 fails { Usage } {
     n * unit
 }
 
-priv fn ms(ns: u64) -> str { "${std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 4)} ms" }
-
-pub fn render(r: Report) -> str {
-    let t = r.tally
-    let done: u64 = t.hist.count
-    let errors: u64 = tally_errors(t)
-    let secs: f64 = r.elapsed_ns.to_f64() / 1000000000.0
-    let avg: u64 = if done == 0 { 0 } else { t.hist.sum / done }
-    let low: u64 = if done == 0 { 0 } else { t.hist.min }
-    let s: str = "Summary:\n"
-    s.push("  Completed:    $done\n  Errors:       $errors\n")
-    if t.cut_off > 0 { s.push("  Cut off:      ${t.cut_off} (still running when time was up)\n") }
-    s.push("  Total:        ${std.text.fmt_f64_fixed(secs, 4)} s\n")
-    s.push("  Requests/sec: ${std.text.fmt_f64_fixed(done.to_f64() / secs, 1)}\n")
-    s.push("  Body bytes:   ${t.bytes}\n")
-    s.push("  Fastest:      ${ms(low)}\n  Average:      ${ms(avg)}\n  Slowest:      ${ms(t.hist.max)}\n")
-    s.push("\nLatency:\n")
-    for (name, at) in [("10%", 10000u64), ("25%", 25000u64), ("50%", 50000u64), ("75%", 75000u64), ("90%", 90000u64), ("95%", 95000u64), ("99%", 99000u64), ("99.9%", 99900u64), ("99.99%", 99990u64)] {
-        s.push("  $name in ${ms(hist_at(t.hist, at))}\n")
-    }
-    s.push("\nStatus codes:\n")
-    for code in 0u64..1000 {
-        if t.status[code] > 0 { s.push("  [$code] ${t.status[code]}\n") }
-    }
-    if errors > 0 {
-        s.push("\nErrors:\n")
-        for (name, n) in error_rows(t) { if n > 0 { s.push("  $name: $n\n") } }
-    }
-    s
-}
-
-priv fn error_rows(t: Tally) -> Vec<(str, u64)> {
-    [
-        ("could not connect", t.connect_errors),
-        ("connection closed before message completed", t.closed_errors),
-        ("connection broke", t.io_errors),
-        ("not valid HTTP", t.bad_errors),
-        ("timeout", t.timeout_errors),
-        (if t.tls_note.is_empty() { "TLS failed" } else { t.tls_note.clone() }, t.tls_errors),
-    ]
-}
-
-/// `ns` as seconds, or `null` when nothing finished.
-priv fn sec(ns: u64, any: bool) -> str { if any { std.text.fmt_f64_fixed(ns.to_f64() / 1000000000.0, 9) } else { "null" } }
-
-/// The same key names and units (seconds) as oha's JSON, for the parts both have.
-pub fn render_json(r: Report) -> str {
-    let t = r.tally
-    let done: u64 = t.hist.count
-    let any: bool = done > 0
-    let ended: u64 = done + tally_errors(t)
-    let secs: f64 = r.elapsed_ns.to_f64() / 1000000000.0
-    let rate: str = if ended == 0 { "null" } else { std.text.fmt_f64_fixed(done.to_f64() / ended.to_f64(), 6) }
-    let avg: u64 = if any { t.hist.sum / done } else { 0 }
-    let s: str = "{\n  \"summary\": {\n"
-    s.push("    \"successRate\": $rate,\n    \"total\": ${sec(r.elapsed_ns, true)},\n")
-    s.push("    \"slowest\": ${sec(t.hist.max, any)},\n    \"fastest\": ${sec(t.hist.min, any)},\n    \"average\": ${sec(avg, any)},\n")
-    s.push("    \"requestsPerSec\": ${std.text.fmt_f64_fixed(done.to_f64() / secs, 4)},\n    \"totalData\": ${t.bytes},\n")
-    s.push("    \"sizePerRequest\": ${if any { "${t.bytes / done}" } else { "null" }},\n    \"sizePerSec\": ${std.text.fmt_f64_fixed(t.bytes.to_f64() / secs, 4)}\n  },\n")
-    s.push("  \"latencyPercentiles\": {")
-    let sep: str = "\n"
-    for (name, at) in [("p10", 10000u64), ("p25", 25000u64), ("p50", 50000u64), ("p75", 75000u64), ("p90", 90000u64), ("p95", 95000u64), ("p99", 99000u64), ("p99.9", 99900u64), ("p99.99", 99990u64)] {
-        s.push("$sep    \"$name\": ${sec(hist_at(t.hist, at), any)}")
-        sep = ",\n"
-    }
-    s.push("\n  },\n  \"statusCodeDistribution\": {")
-    sep = "\n"
-    for code in 0u64..1000 {
-        if t.status[code] > 0 {
-            s.push("$sep    \"$code\": ${t.status[code]}")
-            sep = ",\n"
-        }
-    }
-    s.push("\n  },\n  \"errorDistribution\": {")
-    sep = "\n"
-    let rows: Vec<(str, u64)> = error_rows(t)
-    rows.push(("aborted due to deadline", t.cut_off))
-    for (name, n) in rows {
-        if n > 0 {
-            s.push("$sep    ${std.json.encode(name)}: $n")
-            sep = ",\n"
-        }
-    }
-    s.push("\n  }\n}\n")
-    s
-}
-
-/// What to ask for, before it becomes bytes.
-pub struct Ask {
-    pub url: str
-    pub method: str
-    pub headers: Vec<str>
-    pub body: Option<Vec<u8>>
-}
-
-/// Where a redirect with `status` to `location` leads. As browsers do, 303 becomes a GET, and so
-/// do 301 and 302 after a POST. A login or cookie never goes along to another site.
-pub fn follow(ask: Ask, status: u64, location: str) -> Ask fails { Usage } {
-    let old: std.url.Url = std.url.parse(ask.url) catch { _ => fail Usage { message: "not a valid address: ${ask.url}" } }
-    let next: std.url.Url = old.resolve(location) catch { _ => fail Usage { message: "the page forwards to something that is not an address: $location" } }
-    if next.scheme != "http" && next.scheme != "https" { fail Usage { message: "the page forwards to ${next.scheme}://, which boha can't test" } }
-    let same: bool = next.scheme == old.scheme && next.host == old.host && next.port == old.port
-    let plain: bool = (status == 303 && ask.method != "HEAD") || ((status == 301 || status == 302) && ask.method == "POST")
-    let headers: Vec<str> = []
-    for h in ask.headers {
-        let name: str = std.text.ascii_lower_str(h).clone()
-        if !same && (name.starts_with("authorization:") || name.starts_with("cookie:") || name.starts_with("proxy-authorization:") || name.starts_with("host:")) { continue }
-        if plain && name.starts_with("content-type:") { continue }
-        headers.push(h.clone())
-    }
-    let url: str = next.text.clone()
-    if next.fragment is .Some(part) { url = url[0..url.len() - part.len() - 1].clone() }
-    Ask { url, method: if plain { "GET" } else { ask.method.clone() }, headers, body: if plain { .None } else { ask.body.clone() } }
-}
-
 /// Everything about a run that the address decides: whom to dial, and the bytes to send.
-priv fn plan_for(ask: Ask, o: Options) -> Plan needs { std.sys.Dns, std.sys.Fs, std.sys.TlsRoots } fails { Usage } {
+priv fn plan_for(ask: Ask, o: Options) -> Plan needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots } fails { Usage } {
     let target: Target = target_of(ask.url)?
     let request: Vec<u8> = request_of(target, ask.method, ask.headers, ask.body, o.disable_keepalive)?
     let hosts: Vec<str> = std.sys.Dns.resolve(target.host) catch { _ => fail Usage { message: "could not find the host ${target.host}" } }
     let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(hosts, target.port) catch { _ => fail Usage { message: "could not read the address of ${target.host}" } }
     if addrs.is_empty() { fail Usage { message: "no address for ${target.host}" } }
+    let addr: std.sys.SocketAddr = answering(addrs)
     let secure: Option<Secure> = if target.secure {
         let name: tls.ServerName = tls.ServerName.parse(target.host) catch { _ => fail Usage { message: "not a name a certificate can have: ${target.host}" } }
         .Some(Secure { name, roots: std.sync.Shared.new<tls.TrustStore>(trust(o.cacert)?) })
     } else {
         .None
     }
-    Plan { addr: addrs[0], request, secure: move secure, one_shot: o.disable_keepalive, no_body: ask.method == "HEAD", requests: 1, conns: 1, threads: 1 }
+    Plan { addr, request, secure: move secure, one_shot: o.disable_keepalive, no_body: ask.method == "HEAD", requests: 1, conns: 1, threads: 1 }
+}
+
+/// The first of `addrs` that accepts a connection, or simply the first when none does. A name such
+/// as `localhost` can have an IPv4 and an IPv6 address with a server on only one of them.
+priv fn answering(addrs: Vec<std.sys.SocketAddr>) -> std.sys.SocketAddr needs { std.sys.Net } {
+    if addrs.len() > 1 {
+        for addr in addrs {
+            match (try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))) {
+                .Ok(fd) => {
+                    std.sys.Net.close_quiet(move fd)
+                    return addr
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    addrs[0]
 }
 
 /// The system's trusted certificates, plus those in the PEM file `extra`.
@@ -295,7 +128,7 @@ priv fn trust(extra: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.
 }
 
 priv fn go(o: Options) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, Sched }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, Kernel }
     fails { Usage, std.sys.IoError }
 {
     if o.requests == 0 || o.connections == 0 { fail Usage { message: "-n and -c must be at least 1" } }
@@ -352,7 +185,7 @@ priv fn go(o: Options) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Sched } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Kernel } {
         try {
             let o: Options = cli.parse<Options>(std.os.args())?
             go(o)?
@@ -365,42 +198,6 @@ pub fn main() -> u8 {
             u => cli.report(u),
         }
     }
-}
-
-priv fn sent_for(url: str, method: str, headers: Vec<str>, body: Option<str>) -> str fails { Usage } {
-    let raw: Option<Vec<u8>> = if body is .Some(b) { .Some(std.bytes.of_str(b)) } else { .None }
-    std.text.from_utf8(request_of(target_of(url)?, method, headers, raw, false)?) ?? ""
-}
-
-test "addresses become targets" {
-    let t: Target = target_of("http://Example.com:8080/a?b=1#c")?
-    assert t.host == "example.com" && t.port == 8080 && !t.secure && t.shown == "example.com:8080" && t.path == "/a?b=1"
-    let s: Target = target_of("https://example.com")?
-    assert s.port == 443 && s.secure && s.shown == "example.com" && s.path == "/"
-    assert target_of("http://[::1]/")?.host == "::1"
-    for bad in ["ftp://example.com", "example.com", "https://me:pw@example.com"] { assert (try target_of(bad)) is .Err }
-}
-
-test "requests carry the method, headers and body asked for" {
-    assert sent_for("http://a.test/x", "GET", [], .None)? == "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nUser-Agent: boha/0.3\r\n\r\n"
-    let post: str = sent_for("http://a.test/x", "POST", ["host:  b.test ", "X-Two: 2:3", "ACCEPT: text/html"], .Some("hi"))?
-    assert post == "POST /x HTTP/1.1\r\nUser-Agent: boha/0.3\r\nhost: b.test\r\nX-Two: 2:3\r\nACCEPT: text/html\r\nContent-Length: 2\r\n\r\nhi"
-    for bad in ["no colon", ": empty", "a b: c", "x: 1\r\ny: 2", "Content-Length: 9"] {
-        assert (try sent_for("http://a.test/", "GET", [bad.clone()], .None)) is .Err
-    }
-    assert (try sent_for("http://a.test/", "GE T", [], .None)) is .Err
-}
-
-test "redirects lead where a browser would go, without the login" {
-    let ask = Ask { url: "https://a.test/x/y?q=1", method: "POST", headers: ["Authorization: s", "X-A: 1", "Content-Type: t"], body: .Some(std.bytes.of_str("hi")) }
-    let near: Ask = follow(ask, 307, "../z#top")?
-    assert near.url == "https://a.test/z" && near.method == "POST" && near.headers.len() == 3 && near.body is .Some
-    let get: Ask = follow(ask, 302, "/z")?
-    assert get.method == "GET" && get.body is .None && get.headers == ["Authorization: s", "X-A: 1"]
-    for away in ["https://b.test/", "http://a.test/", "https://a.test:444/", "//b.test/"] {
-        assert follow(ask, 308, away)?.headers == ["X-A: 1", "Content-Type: t"]
-    }
-    assert (try follow(ask, 301, "ftp://a.test/")) is .Err
 }
 
 test "lengths of time" {
