@@ -1,0 +1,7 @@
+{
+  // boha.sdxrnx.xyz: the files in docs/, plus one small script for the video.
+  "name": "boha",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "../docs", "binding": "ASSETS", "run_worker_first": ["/race.mp4"] }
+}

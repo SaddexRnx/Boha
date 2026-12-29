@@ -4,6 +4,8 @@
 
 <p align="center"><a href="https://github.com/SaddexRnx/Boha/actions/workflows/test.yml"><img src="https://github.com/SaddexRnx/Boha/actions/workflows/test.yml/badge.svg" alt="test status"></a></p>
 
+<p align="center"><a href="https://boha.sdxrnx.xyz"><b>boha.sdxrnx.xyz</b></a></p>
+
 <p align="center"><a href="#watch-the-race">Race</a> · <a href="#results">Benchmarks</a> · <a href="#use-it">Get started</a> · <a href="#how-we-fixed-it-and-why-it-works">How it works</a></p>
 
 ## Blood × oha
@@ -277,6 +279,7 @@ also counts failed ones. boha's JSON has oha's main sections, not all of them.
 | `hist.blood` | The fixed-size table of times |
 | `main.blood` | Options, requests and reports |
 | `vendor/tls/` | Blood's TLS package with our changes, listed in `CHANGES.patch` |
+| `docs/`, `site/` | The website |
 | `bench/` | Everything needed to repeat the tests |
 
 ## Run the race yourself
