@@ -1,8 +1,26 @@
-# boha
+<p align="center"><a href="https://github.com/SaddexRnx/Boha"><img src="docs/logo/banner.svg" alt="Blood × oha = boha" width="100%"></a></p>
+
+# Your website needs a blood test
+
+**boha sends a crowd of pretend visitors to your website and tells you if it survives.** It can send 10 million of
+them using 4 MB of memory. The Rust tool it was rebuilt from needs 1,815 MB.
 
 [![test](https://github.com/SaddexRnx/Boha/actions/workflows/test.yml/badge.svg)](https://github.com/SaddexRnx/Boha/actions/workflows/test.yml)
 
-**An HTTP load tester that sends 10 million requests in 4 MB of memory.**
+[Watch the race](#watch-the-race) · [Results](#results) · [Get started](#use-it) · [How it works](#how-we-fixed-it-and-why-it-works)
+
+## Blood × oha
+
+| | |
+|---|---|
+| 🩸 **[Blood](https://github.com/anomalyco/blood)** | A brand new programming language by [Anomaly](https://github.com/anomalyco) |
+| 🦀 **[oha](https://github.com/hatoo/oha)** | A load tester people love, written in Rust by [hatoo](https://github.com/hatoo) |
+| ⚡ **boha** | One, rebuilt in the other |
+
+People keep rewriting tools in Rust. We took a good Rust tool and went the other way, just to see what would
+happen. oha set the bar, Blood gave us the tools, and both deserve a star.
+
+## Watch the race
 
 ![boha and oha each sending 3 million requests. boha finishes in 12.2 seconds using 5 MB. oha takes 22.0 seconds and 444 MB.](docs/race.gif)
 
@@ -22,9 +40,6 @@ So you find out whether your site can handle a crowd *before* the real crowd arr
 ```sh
 ./boha -n 10000 -c 50 http://localhost:3000/   # 10,000 visits, 50 at a time
 ```
-
-It is a rebuild of the core of [oha](https://github.com/hatoo/oha), a popular load tester written in Rust, in a
-new language called [Blood](https://github.com/anomalyco/blood). The name is Blood + oha.
 
 ```
 Memory after 10 million requests
@@ -270,4 +285,4 @@ boha is an independent rebuild and is not affiliated with oha or Blood. It exist
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The logo files are in [docs/logo](docs/logo).
