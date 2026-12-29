@@ -64,6 +64,10 @@ for label, c, ok in (
                 r, _ = s.accept()
             except OSError:
                 return
+            # boha may first look whether an address answers at all, and hang up without a word.
+            if not r.recv(1, socket.MSG_PEEK):
+                r.close()
+                continue
             n[0] += 1
             i = n[0]
             try:
