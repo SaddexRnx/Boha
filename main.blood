@@ -2,7 +2,7 @@
 namespace boha
 
 /// Keep in step with `package.blood`.
-priv const VERSION: str = "0.3.0"
+priv const VERSION: str = "0.4.0"
 
 @derive(cli.Command)
 @cli.Command(name: "boha")
@@ -47,6 +47,12 @@ pub struct Options {
     no_tui: bool,
     @cli.Command(help: "text or json", default: "text")
     output_format: str,
+    @cli.Command(help: "Exit with 3 unless 99% of requests finish within this, such as 80ms", default: "")
+    fail_if_p99_over: str,
+    @cli.Command(help: "Exit with 3 if more than this share of requests goes wrong, such as 1%", default: "")
+    fail_if_errors_over: str,
+    @cli.Command(help: "Exit with 3 if fewer than this many requests a second finish (0 means no limit)", default: "0")
+    fail_if_rate_under: u64,
     @cli.Command(help: "Threads (0 means one per CPU)", default: "0")
     worker_threads: u64,
     @cli.Command(positional: true, help: "http:// or https:// address to test")
@@ -148,6 +154,10 @@ priv fn go(o: Options) -> u8
     let duration_ns: u64 = span_of(o.duration)?
     let timeout_ns: u64 = span_of(o.timeout)?
     let connect_timeout_ns: u64 = span_of(o.connect_timeout)?
+    let limits = Limits {}
+    if !o.fail_if_p99_over.is_empty() { limits.p99_ns = .Some(span_of(o.fail_if_p99_over)?) }
+    if !o.fail_if_errors_over.is_empty() { limits.errors = .Some(share_of_text(o.fail_if_errors_over)?) }
+    if o.fail_if_rate_under > 0 { limits.rate = .Some(o.fail_if_rate_under) }
     if o.body is .Some && o.body_file is .Some { fail Usage { message: "use -d or -D, not both" } }
     let body: Option<Vec<u8>> = match (o.body, o.body_file) {
         (.Some(text), _) => .Some(std.bytes.of_str(text))
@@ -191,12 +201,15 @@ priv fn go(o: Options) -> u8
     if !o.no_tui && o.output_format == "text" && std.sys.Stdio.is_tty(1) { plan.live = ask.url.clone() }
     let shown: bool = !plan.live.is_empty()
     let r: Report = run_plan(move plan)
+    let verdicts: Vec<Verdict> = judge(limits, r)
     if shown { std.sys.Stdio.write_out("\n")? }
-    std.sys.Stdio.write_out(if o.output_format == "json" { render_json(r) } else { render(r) })?
+    std.sys.Stdio.write_out(if o.output_format == "json" { render_json(r, verdicts) } else { "${render(r)}${render_verdicts(verdicts)}" })?
     if o.output_format == "text" && !r.tally.redirect.is_empty() {
         std.sys.Stdio.write_out("\nThis page forwards to ${r.tally.redirect}\nAdd -r 5 to test the page it leads to.\n")?
     }
-    if r.tally.hist.count == 0 { 1 } else { 0 }
+    if r.tally.hist.count == 0 { return 1 }
+    for v in verdicts { if !v.passed { return 3 } }
+    0
 }
 
 pub fn main() -> u8 {

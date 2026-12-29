@@ -83,11 +83,15 @@ pub fn hist_split(h: Hist, edges: [u64; 7]) -> [u64; 8] {
 /// The value at `per_100k` / 100000 of the way through, indexed the way oha does it.
 pub fn hist_at(h: Hist, per_100k: u64) -> u64 {
     if h.count == 0 { return 0 }
-    let rank: u64 = std.num.min<u64>(h.count * per_100k / 100000, h.count - 1)
+    hist_nth(h, std.num.min<u64>(h.count * per_100k / 100000, h.count - 1))
+}
+
+/// The `n`th shortest value, counting from 0.
+pub fn hist_nth(h: Hist, n: u64) -> u64 {
     let seen: u64 = 0
     for i in 0..BUCKETS {
         seen += h.buckets[i]
-        if seen > rank { return std.num.clamp<u64>(value_of(i), h.min, h.max) }
+        if seen > n { return std.num.clamp<u64>(value_of(i), h.min, h.max) }
     }
     h.max
 }

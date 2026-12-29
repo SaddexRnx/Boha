@@ -30,5 +30,6 @@ jobs:
           python3 attack.py 20000
           python3 check_swap.py
           python3 check_tls12.py
+          python3 check_limits.py
           pip install --break-system-packages -q h2
           python3 check_http2.py 20000

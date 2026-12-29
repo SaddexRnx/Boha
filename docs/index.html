@@ -141,6 +141,15 @@ t.hold_ns = add_time(t.hold_ns, t.hold_ns * <span class="n">3</span>)</pre></fig
           + i % rate * <span class="n">1000000000</span> / rate
 }</pre></figure></div>
 </section>
+<section class="pad engine" id="limits">
+<div class="split"><div><h2>Catch a slow release before your users do</h2><p>Set limits, and boha tells your script whether the server kept to them. Requests that never get a reply count as slow, so a server that hangs can’t pass as fast.</p></div><figure class="win "><figcaption>--fail-if-p99-over 80ms --fail-if-errors-over 1%</figcaption><pre tabindex="0">Status codes:
+  [200] 9750
+  [503] 250
+
+Limits:
+  passed  99% in 3.9895 ms, limit 80.0000 ms
+  <b>FAILED</b>  2.5000% went wrong, limit 1.0000%</pre></figure></div>
+</section>
 <section class="pad band" id="good-to-know">
 <h2>Good to know before you use it</h2>
 <div class="safety"><h3>Use fake data over HTTPS</h3><p>Don’t send real passwords or keys through boha. Its encryption code comes from two projects that are still experimental, Blood and blood-browser, and we changed parts of both. It passes our tests, but no independent security expert has checked it.</p></div>

@@ -1,6 +1,6 @@
 Package {
     name: "boha"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "boha.main"
     ffi: Ffi { symbols: ["sched_yield", "sched_getaffinity", "sched_setaffinity", "getsockopt"] }
     deps: [

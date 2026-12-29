@@ -1,0 +1,157 @@
+/// Pass or fail limits, so that a script can stop when a server got slower or started to break.
+namespace boha
+
+/// What a run must keep to. `None` where nothing was asked.
+@derive(Copy)
+pub struct Limits {
+    /// The longest that 99 of 100 requests may take, in nanoseconds.
+    pub p99_ns: Option<u64> = .None
+    /// The largest share of requests that may go wrong, in millionths.
+    pub errors: Option<u64> = .None
+    /// The fewest finished requests per second.
+    pub rate: Option<u64> = .None
+}
+
+/// How one limit turned out.
+pub struct Verdict {
+    /// The option that set it, without its dashes.
+    pub name: str
+    pub passed: bool
+    /// What was measured, and what was allowed, in words.
+    pub note: str
+}
+
+/// Reads `1%`, `0.5%` or `0` as millionths.
+pub fn share_of_text(text: str) -> u64 fails { Usage } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let end: u64 = if text.ends_with("%") { raw.len() - 1 } else { raw.len() }
+    let bad = "not a percentage from 0 to 100: $text (try 1% or 0.5%)"
+    // 1% is 10,000 millionths, so there is room for four digits after the point.
+    let whole: u64 = 0
+    let part: u64 = 0
+    let unit: u64 = 10000
+    let digits: u64 = 0
+    let point: bool = false
+    for i in 0..end {
+        if raw[i] == '.' && !point && digits > 0 {
+            point = true
+            continue
+        }
+        if raw[i] < '0' || raw[i] > '9' || digits == 7 { fail Usage { message: bad } }
+        let digit: u64 = (raw[i] - '0').to_u64()
+        digits += 1
+        if point {
+            unit = unit / 10
+            if unit == 0 { fail Usage { message: bad } }
+            part += digit * unit
+        } else {
+            whole = whole * 10 + digit
+        }
+    }
+    let share: u64 = whole * 10000 + part
+    if digits == 0 || raw[end - 1] == '.' || share > 1000000 { fail Usage { message: bad } }
+    share
+}
+
+/// Requests that went wrong: no whole reply, or a reply that says so (400 and up).
+priv fn wrong(t: Tally) -> u64 {
+    let n: u64 = tally_errors(t)
+    for code in 400u64..1000 { n += t.status[code] }
+    n
+}
+
+/// Judges the run by every limit that was set.
+pub fn judge(limits: Limits, r: Report) -> Vec<Verdict> {
+    let t = r.tally
+    let done: u64 = t.hist.count
+    let ended: u64 = done + tally_errors(t)
+    let out: Vec<Verdict> = []
+    if limits.p99_ns is .Some(most) {
+        // A request that never got its reply was slower than any that did. Leaving those out would
+        // make a server that hangs look fast.
+        // Otherwise this is the same request that the results show at 99%.
+        let nth: u64 = if ended == 0 { 0 } else { std.num.min<u64>(ended * 99 / 100, ended - 1) }
+        let passed: bool = false
+        let seen: str = if nth >= done {
+            "1 in 100 requests or more never got a reply"
+        } else {
+            let p99: u64 = hist_nth(t.hist, nth)
+            passed = p99 <= most
+            "99% in ${ms(p99)}"
+        }
+        out.push(Verdict { name: "fail-if-p99-over", passed, note: "$seen, limit ${ms(most)}" })
+    }
+    if limits.errors is .Some(most) {
+        let n: u64 = wrong(t)
+        let share: f64 = if ended == 0 { 100.0 } else { n.to_f64() * 100.0 / ended.to_f64() }
+        let passed: bool = ended > 0 && n * 1000000 <= most * ended
+        out.push(Verdict { name: "fail-if-errors-over", passed, note: "${std.text.fmt_f64_fixed(share, 4)}% went wrong, limit ${std.text.fmt_f64_fixed(most.to_f64() / 10000.0, 4)}%" })
+    }
+    if limits.rate is .Some(least) {
+        let rate: f64 = done.to_f64() * 1000000000.0 / std.num.max<u64>(r.elapsed_ns, 1).to_f64()
+        out.push(Verdict { name: "fail-if-rate-under", passed: rate >= least.to_f64(), note: "${std.text.fmt_f64_fixed(rate, 1)} requests a second, limit $least" })
+    }
+    out
+}
+
+/// The verdicts as a part of the text results, or nothing when there are none.
+pub fn render_verdicts(all: Vec<Verdict>) -> str {
+    if all.is_empty() { return "" }
+    let s: str = "\nLimits:\n"
+    for v in all { s.push("  ${if v.passed { "passed" } else { "FAILED" }}  ${v.note}\n") }
+    s
+}
+
+priv fn report_with(times: [u64], timeouts: u64) -> Report {
+    let t: Tally = tally_new()
+    for ns in times {
+        hist_add(mut t.hist, ns)
+        t.status[200] += 1
+    }
+    t.timeout_errors = timeouts
+    Report { tally: move t, elapsed_ns: 1000000000 }
+}
+
+test "percentages" {
+    assert share_of_text("1%")? == 10000 && share_of_text("0.5%")? == 5000 && share_of_text("0")? == 0
+    assert share_of_text("100%")? == 1000000 && share_of_text("0.0001%")? == 1
+    for text in ["", "%", ".5%", "1.%", "-1%", "101%", "1.2.3%", "0.00001%", "a%", "99999999999999999999%", "1 %"] {
+        assert (try share_of_text(text)) is .Err
+    }
+}
+
+test "a limit is judged by its own number" {
+    let r: Report = report_with([1000000, 2000000, 3000000, 90000000], 0)
+    assert !judge(Limits { p99_ns: .Some(80000000) }, r)[0].passed
+    assert judge(Limits { p99_ns: .Some(100000000) }, r)[0].passed
+    assert judge(Limits { rate: .Some(4) }, r)[0].passed && !judge(Limits { rate: .Some(5) }, r)[0].passed
+    assert judge(Limits { errors: .Some(0) }, r)[0].passed
+    assert judge(Limits {}, r).is_empty()
+}
+
+test "the limit looks at the same request as the results" {
+    for n in 1u64..400 {
+        let times: Vec<u64> = []
+        for i in 1..=n { times.push(i * 1000000) }
+        let r: Report = report_with(times.view_of(), 0)
+        let shown: u64 = hist_at(r.tally.hist, 99000)
+        assert judge(Limits { p99_ns: .Some(shown) }, r)[0].passed && !judge(Limits { p99_ns: .Some(shown - 1) }, r)[0].passed
+    }
+}
+
+test "requests without a reply count as slow and as wrong" {
+    let fast: Vec<u64> = Vec.filled<u64>(98, 1000000)
+    // 98 fast ones and 2 lost: the 99th of 100 never came.
+    let r: Report = report_with(fast.view_of(), 2)
+    assert !judge(Limits { p99_ns: .Some(NEVER) }, r)[0].passed
+    assert judge(Limits { errors: .Some(20000) }, r)[0].passed && !judge(Limits { errors: .Some(19999) }, r)[0].passed
+    // 1 lost of 200 is few enough.
+    assert judge(Limits { p99_ns: .Some(2000000) }, report_with(Vec.filled<u64>(199, 1000000).view_of(), 1))[0].passed
+    // Replies that say something went wrong are errors too.
+    let sick: Report = report_with([1000000, 1000000], 0)
+    sick.tally.status[200] = 1
+    sick.tally.status[503] = 1
+    assert !judge(Limits { errors: .Some(499999) }, sick)[0].passed
+    // Nothing at all came back: every limit is broken.
+    for v in judge(Limits { p99_ns: .Some(1), errors: .Some(1000000), rate: .Some(1) }, report_with([], 0)) { assert !v.passed }
+}

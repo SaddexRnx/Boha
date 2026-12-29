@@ -103,7 +103,8 @@ against a server that speaks nothing newer:
 
 Over HTTP/1.1. The two run in turns, and who goes first swaps every round. Each set of rounds was run once with
 version 0.1.0, and nothing was left out. Later versions are just as fast: 0.2.0 won 14 of 30 rounds
-against 0.1.0, and 0.3.0 won 17 of 30 against 0.2.0.
+against 0.1.0, 0.3.0 won 17 of 30 against 0.2.0, and
+0.4.0 won 14 of 30 against 0.3.0.
 
 | Test | Rival | boha | Rival's speed | Difference | Rounds boha won |
 |---|---|---:|---:|---:|---:|
@@ -245,9 +246,50 @@ blood build boha.main -o boha
 | `-r` | Follow up to this many redirects first, then test the page they lead to | 0 |
 | `--no-tui` | No live charts, only the results at the end | off |
 | `--output-format` | `text` or `json` | text |
+| `--fail-if-p99-over` | Fail unless 99% of requests finish within this, such as `80ms` | off |
+| `--fail-if-errors-over` | Fail if more than this share of requests goes wrong, such as `1%` | off |
+| `--fail-if-rate-under` | Fail if fewer than this many requests a second finish | off |
 | `--worker-threads` | Threads (0 means one per CPU) | 0 |
 
 **Only test servers you own or have permission to test.**
+
+### Catch a slow release before your users do
+
+New in version 0.4.0. Give boha limits, and it says whether your server kept to them:
+
+```sh
+./boha-linux-x64 -n 10000 --fail-if-p99-over 80ms --fail-if-errors-over 1% http://localhost:3000/
+```
+
+This is how a run against a server with a problem ends:
+
+```
+Status codes:
+  [200] 9750
+  [503] 250
+
+Limits:
+  passed  99% in 3.9895 ms, limit 80.0000 ms
+  FAILED  2.5000% went wrong, limit 1.0000%
+```
+
+boha then exits with a code that any script or CI job understands. In GitHub Actions, a broken limit stops the job:
+
+```yaml
+- run: git clone --depth 1 https://github.com/SaddexRnx/Boha
+- run: ./Boha/boha-linux-x64 -n 10000 --fail-if-p99-over 80ms --fail-if-errors-over 1% http://localhost:3000/
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | At least one reply came, and every limit was kept |
+| 1 | No reply came at all |
+| 2 | An option is wrong |
+| 3 | A limit was broken |
+
+Going wrong means that no whole reply came, or one with a status of 400 or more. A request that never got its reply
+also counts as slower than any that did, so a server that hangs can't pass as fast. With JSON output, the verdicts are
+under `limits`.
 
 ## Good to know before you use it
 
@@ -288,6 +330,7 @@ also counts failed ones. boha's JSON has oha's main sections, not all of them.
 | `secure.blood` | HTTPS |
 | `probe.blood` | Asking a server which TLS version it speaks |
 | `hist.blood` | The fixed table of response times |
+| `limits.blood` | Pass or fail limits |
 | `live.blood`, `report.blood` | The live screen, and the results |
 | `vendor/tls/` | Blood's TLS package with our changes, listed in `CHANGES.patch` |
 | `vendor/tls12/` | TLS 1.2 from blood-browser, with our changes listed the same way |
@@ -308,6 +351,7 @@ python3 duel.py wrk 25 http://127.0.0.1:9300/        # head-to-head rounds again
 python3 details.py                                   # memory, response times and new connections
 python3 attack.py 20000                              # broken and hostile servers
 python3 check_options.py                             # timed runs, rates, timeouts and frozen servers
+python3 check_limits.py                              # pass or fail limits, on good and bad servers
 python3 check_https.py                               # HTTPS, headers and uploads
 python3 check_tls12.py                               # TLS 1.2 with every cipher, and what must be refused
 python3 check_http2.py                               # HTTP/2, with a strict library and hostile servers
