@@ -86,8 +86,9 @@
 </tbody></table></div>
 <p class="note">Each set of rounds was run once with the final program, and nothing was left out.</p>
 <h3>Where boha is not faster</h3>
-<p class="note">The big lead over wrk needs the server on the same computer, reached as localhost, and using more than one process. Without that, the two are about level: boha won 10 of 15 rounds over the computer’s network address, and 5 of 15 against a server with a single process.</p>
-<p class="note">All of this ran on one 2-core Linux VM, with nginx on the same machine. Your numbers will differ. <a href="https://github.com/SaddexRnx/Boha/tree/main/bench/results">See every result</a> or <a href="https://github.com/SaddexRnx/Boha#run-the-tests-yourself">run the tests yourself</a>.</p>
+<p class="note"><b>The big lead over wrk is for a server on your own computer,</b> tested as localhost, that uses more than one process. In other cases the two are about level: boha won 10 of 15 rounds when the same computer was reached by its network address, and 5 of 15 against a server with one process.</p>
+<p class="note"><b>Over the internet, every tool is about level.</b> We tried six of them on this website with 330 visits a round. boha managed 545 requests a second and the others 443 to 524, but the results overlap too much to call it a win. Most of the time goes on waiting for the website.</p>
+<p class="note">Everything except the internet test ran on one 2-core Linux VM, with nginx on the same machine. Your numbers will differ. <a href="https://github.com/SaddexRnx/Boha/tree/main/bench/results">See every result</a> or <a href="https://github.com/SaddexRnx/Boha#run-the-tests-yourself">run the tests yourself</a>.</p>
 </section>
 <section class="pad race" id="race">
 <h2>The race</h2>

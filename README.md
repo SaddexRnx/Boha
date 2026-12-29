@@ -82,7 +82,24 @@ Without them, the two are about level:
 | Server reached by the computer's network address, not `localhost` | 267,290 | 257,654 | 10 of 15 |
 | Server with a single process | 189,419 | 213,933 | 5 of 15 |
 
-Neither result is clear enough to rule out luck. We have not measured over a real network.
+Neither result is clear enough to rule out luck.
+
+### Over the internet
+
+Against a real website, our own [boha.sdxrnx.xyz](https://boha.sdxrnx.xyz), all six tools are about level:
+
+| Tool | Requests per second | Range over 5 rounds | Half of replies within |
+|---|---:|---:|---:|
+| boha | 545 | 426 to 556 | 16.97 ms |
+| k6 | 524 | 481 to 535 | 17.41 ms |
+| hey | 512 | 459 to 541 | 17.30 ms |
+| oha | 467 | 386 to 507 | 17.69 ms |
+| bombardier | 451 | 432 to 543 | 17.10 ms |
+| ab | 443 | 320 to 457 | 17.00 ms |
+
+boha came first, but the ranges overlap, so don't read a win into it. Nearly all the time goes on waiting for the
+website. This was a small test on purpose: 330 visits a round with 10 connections, from one of GitHub's computers.
+Every visit got a good reply. wrk is missing because it can't stop at an exact number of visits.
 
 ### Memory and response times
 
@@ -230,6 +247,7 @@ python3 check_options.py                             # timed runs, rates, timeou
 python3 check_https.py                               # HTTPS, headers and uploads
 python3 check_swap.py                                # certificates swapped mid-run
 python3 record.py && python3 film.py                 # the race video
+python3 online.py https://your-own-site.example/     # 10,000 visits over the internet
 sh setup.sh stop
 ```
 

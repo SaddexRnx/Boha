@@ -1,0 +1,8 @@
+https://boha.sdxrnx.xyz/: first 100 visits all answered
+5 rounds of 330 visits each, 10 connections. Every visit got a 200.
+  boha             545/s  (426 to 556)   half within  16.97 ms
+  k6               524/s  (481 to 535)   half within  17.41 ms
+  hey              512/s  (459 to 541)   half within  17.30 ms
+  oha              467/s  (386 to 507)   half within  17.69 ms
+  bombardier       451/s  (432 to 543)   half within  17.10 ms
+  ab               443/s  (320 to 457)   half within  17.00 ms
