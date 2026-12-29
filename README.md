@@ -1,6 +1,13 @@
 # boha
 
+[![test](https://github.com/SaddexRnx/Boha/actions/workflows/test.yml/badge.svg)](https://github.com/SaddexRnx/Boha/actions/workflows/test.yml)
+
 **An HTTP load tester that sends 10 million requests in 4 MB of memory.**
+
+![boha and oha each sending 3 million requests. boha finishes in 12.2 seconds using 5 MB. oha takes 22.0 seconds and 444 MB.](docs/race.gif)
+
+*Real recordings at real speed: 3 million requests each, live charts on. The two ran one after the other on the
+same machine, so neither slowed the other down. [Watch as a video](docs/race.mp4).*
 
 ## What is boha?
 
@@ -28,9 +35,23 @@ boha  ▏                                             4 MB
 
 In our tests it used **432 times less memory** and was **faster in all 9 speed tests**, by 5% to 89%.
 
+## See it
+
+**While it runs**, you get live charts:
+
+![boha's live screen: requests per second, how many are done, errors, memory and response times](docs/live.png)
+
+**The end of the race above.** boha took 12.2 s and 5 MB, oha 22.0 s and 444 MB:
+
+![Final screens of both tools](docs/finish.png)
+
+**Head-to-head rounds**, straight from the terminal. The number after each name is requests per second:
+
+![Output of duel.py: boha ahead in all five tests](docs/rounds.png)
+
 ## Results
 
-Compared with oha 1.17.0, using its fastest official build (PGO) with its live display turned off.
+Compared with oha 1.17.0, using its fastest official build (PGO) with both tools' live charts turned off.
 
 ### Speed (requests per second, higher is better)
 
@@ -77,6 +98,9 @@ are about 4 ms, this kernel's scheduler step, so the likely cause is busy thread
 server is nginx unless named. Runs alternate between the two tools and the numbers are medians of 7
 or more, except the 10-million rows, which are one run each. There are 50 connections, or 20 for the Python server.
 Speed on a shared VM moves around between runs, so please rerun it on your own hardware. Memory barely moves.
+
+Live charts cost speed in both tools: about 12% for boha and 14% for oha in our test. Add `--no-tui` when you want
+the highest numbers.
 
 ## The problem
 
@@ -141,6 +165,7 @@ requests, check every byte, and misbehave on purpose.
 - The changed TLS package passes all 564 of Blood's own TLS tests. The new signature check also gives the
   right answer on all 484 [Wycheproof](https://github.com/C2SP/wycheproof) P-256 cases, a collection built to
   break signature checkers.
+- When a page forwards to another site, boha doesn't pass your login or cookies along.
 - Pointed at a server that isn't really HTTPS, boha sent no part of the request in the clear.
 
 ## Use it
@@ -174,6 +199,8 @@ blood build boha.main -o boha
 | `-T` | Content-Type | none |
 | `--cacert` | Extra trusted certificates (PEM file) | none |
 | `--disable-keepalive` | New connection for every request | off |
+| `-r` | Follow up to this many redirects first, then test the page they lead to | 0 |
+| `--no-tui` | No live charts, only the results at the end | off |
 | `--output-format` | `text` or `json` | text |
 | `--worker-threads` | Threads (0 means one per CPU) | 0 |
 
@@ -188,12 +215,10 @@ still experimental, and we changed parts of it. No security expert has checked e
 |---|---|
 | Older HTTPS (TLS 1.2) | Sites that don't support the newer TLS 1.3 can't be tested |
 | HTTP/2 and HTTP/3 | Sites are tested over HTTP/1.1, which nearly all of them accept |
-| Live charts | You get the results at the end, not while it runs |
-| Redirects | If a page forwards somewhere else, boha counts the forward and doesn't follow it |
 | Bursts | You can set a steady rate, but not waves of traffic |
 | Skipping certificate checks | For your own test server, pass its certificate with `--cacert` |
 | Reusing HTTPS sessions | Every new connection does the full handshake, like a first-time visitor |
-| Mac and Windows | Only Linux has been tested |
+| Windows | Not tested. Speed has only been measured on Linux |
 
 oha does more, so use it if you need these. That is also part of why boha's program is smaller (2.0 MB against
 11.9 MB).
@@ -211,6 +236,7 @@ also counts failed ones. boha's JSON has oha's main sections, not all of them.
 | File | What's in it |
 |---|---|
 | `engine.blood` | Connections, threads, schedule and timeouts |
+| `live.blood` | The live charts |
 | `wire.blood` | Reads HTTP replies |
 | `secure.blood` | HTTPS |
 | `hist.blood` | The fixed-size table of times |

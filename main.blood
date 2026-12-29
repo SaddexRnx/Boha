@@ -34,6 +34,10 @@ pub struct Options {
     cacert: Option<str>,
     @cli.Command(help: "Open a new connection for every request")
     disable_keepalive: bool,
+    @cli.Command(short: "r", help: "Follow up to this many redirects first, then test the page they lead to", default: "0")
+    redirect: u64,
+    @cli.Command(help: "No live charts, only the results at the end")
+    no_tui: bool,
     @cli.Command(help: "text or json", default: "text")
     output_format: str,
     @cli.Command(help: "Threads (0 means one per CPU)", default: "0")
@@ -102,7 +106,7 @@ pub fn request_of(t: Target, method: str, headers: Vec<str>, body: Option<Vec<u8
         given.push(name.clone())
     }
     let s: str = "$method ${t.path} HTTP/1.1\r\n"
-    for (name, value) in [("Host", t.shown.clone()), ("Accept", "*/*"), ("User-Agent", "boha/0.2")] {
+    for (name, value) in [("Host", t.shown.clone()), ("Accept", "*/*"), ("User-Agent", "boha/0.3")] {
         if !given.contains(std.text.ascii_lower_str(name)) { s.push("$name: $value\r\n") }
     }
     s.push(rest)
@@ -228,6 +232,50 @@ pub fn render_json(r: Report) -> str {
     s
 }
 
+/// What to ask for, before it becomes bytes.
+pub struct Ask {
+    pub url: str
+    pub method: str
+    pub headers: Vec<str>
+    pub body: Option<Vec<u8>>
+}
+
+/// Where a redirect with `status` to `location` leads. As browsers do, 303 becomes a GET, and so
+/// do 301 and 302 after a POST. A login or cookie never goes along to another site.
+pub fn follow(ask: Ask, status: u64, location: str) -> Ask fails { Usage } {
+    let old: std.url.Url = std.url.parse(ask.url) catch { _ => fail Usage { message: "not a valid address: ${ask.url}" } }
+    let next: std.url.Url = old.resolve(location) catch { _ => fail Usage { message: "the page forwards to something that is not an address: $location" } }
+    if next.scheme != "http" && next.scheme != "https" { fail Usage { message: "the page forwards to ${next.scheme}://, which boha can't test" } }
+    let same: bool = next.scheme == old.scheme && next.host == old.host && next.port == old.port
+    let plain: bool = (status == 303 && ask.method != "HEAD") || ((status == 301 || status == 302) && ask.method == "POST")
+    let headers: Vec<str> = []
+    for h in ask.headers {
+        let name: str = std.text.ascii_lower_str(h).clone()
+        if !same && (name.starts_with("authorization:") || name.starts_with("cookie:") || name.starts_with("proxy-authorization:") || name.starts_with("host:")) { continue }
+        if plain && name.starts_with("content-type:") { continue }
+        headers.push(h.clone())
+    }
+    let url: str = next.text.clone()
+    if next.fragment is .Some(part) { url = url[0..url.len() - part.len() - 1].clone() }
+    Ask { url, method: if plain { "GET" } else { ask.method.clone() }, headers, body: if plain { .None } else { ask.body.clone() } }
+}
+
+/// Everything about a run that the address decides: whom to dial, and the bytes to send.
+priv fn plan_for(ask: Ask, o: Options) -> Plan needs { std.sys.Dns, std.sys.Fs, std.sys.TlsRoots } fails { Usage } {
+    let target: Target = target_of(ask.url)?
+    let request: Vec<u8> = request_of(target, ask.method, ask.headers, ask.body, o.disable_keepalive)?
+    let hosts: Vec<str> = std.sys.Dns.resolve(target.host) catch { _ => fail Usage { message: "could not find the host ${target.host}" } }
+    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(hosts, target.port) catch { _ => fail Usage { message: "could not read the address of ${target.host}" } }
+    if addrs.is_empty() { fail Usage { message: "no address for ${target.host}" } }
+    let secure: Option<Secure> = if target.secure {
+        let name: tls.ServerName = tls.ServerName.parse(target.host) catch { _ => fail Usage { message: "not a name a certificate can have: ${target.host}" } }
+        .Some(Secure { name, roots: std.sync.Shared.new<tls.TrustStore>(trust(o.cacert)?) })
+    } else {
+        .None
+    }
+    Plan { addr: addrs[0], request, secure: move secure, one_shot: o.disable_keepalive, no_body: ask.method == "HEAD", requests: 1, conns: 1, threads: 1 }
+}
+
 /// The system's trusted certificates, plus those in the PEM file `extra`.
 priv fn trust(extra: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Usage } {
     let store: tls.TrustStore = match (try tls.TrustStore.system()) {
@@ -257,7 +305,6 @@ priv fn go(o: Options) -> u8
     let duration_ns: u64 = span_of(o.duration)?
     let timeout_ns: u64 = span_of(o.timeout)?
     let connect_timeout_ns: u64 = span_of(o.connect_timeout)?
-    let target: Target = target_of(o.url)?
     if o.body is .Some && o.body_file is .Some { fail Usage { message: "use -d or -D, not both" } }
     let body: Option<Vec<u8>> = match (o.body, o.body_file) {
         (.Some(text), _) => .Some(std.bytes.of_str(text))
@@ -266,20 +313,41 @@ priv fn go(o: Options) -> u8
     }
     let headers: Vec<str> = o.header.clone()
     if o.content_type is .Some(kind) { headers.push("Content-Type: $kind") }
-    let method: str = std.text.ascii_upper_str(o.method)
-    let request: Vec<u8> = request_of(target, method, headers, body, o.disable_keepalive)?
-    let hosts: Vec<str> = std.sys.Dns.resolve(target.host) catch { _ => fail Usage { message: "could not find the host ${target.host}" } }
-    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(hosts, target.port) catch { _ => fail Usage { message: "could not read the address of ${target.host}" } }
-    if addrs.is_empty() { fail Usage { message: "no address for ${target.host}" } }
-    let secure: Option<Secure> = if target.secure {
-        let name: tls.ServerName = tls.ServerName.parse(target.host) catch { _ => fail Usage { message: "not a name a certificate can have: ${target.host}" } }
-        .Some(Secure { name, roots: std.sync.Shared.new<tls.TrustStore>(trust(o.cacert)?) })
-    } else {
-        .None
+    let ask = Ask { url: o.url.clone(), method: std.text.ascii_upper_str(o.method), headers, body }
+    let hops: u64 = 0
+    while hops < o.redirect {
+        let probe: Plan = plan_for(ask, o)?
+        probe.requests = 1
+        probe.conns = 1
+        probe.threads = 1
+        probe.timeout_ns = std.num.min<u64>(timeout_ns, 30000000000)
+        probe.connect_timeout_ns = connect_timeout_ns
+        let seen: Report = run_plan(move probe)
+        if seen.tally.redirect.is_empty() { break }
+        let status: u64 = 0
+        for code in 300u64..400 { if seen.tally.status[code] > 0 { status = code } }
+        ask = follow(ask, status, seen.tally.redirect)?
+        hops += 1
     }
-    let threads: u64 = if o.worker_threads == 0 { std.tasks.Tasks.width() } else { o.worker_threads }
-    let r: Report = run_plan(Plan { addr: addrs[0], request, secure: move secure, one_shot: o.disable_keepalive, no_body: method == "HEAD", requests: if duration_ns == NEVER { o.requests } else { NEVER - 1 }, conns: o.connections, threads, rate: o.rate, duration_ns, timeout_ns, connect_timeout_ns, drain: o.wait_ongoing_requests_after_deadline, correct: o.latency_correction })
+    if hops > 0 { std.sys.Stdio.eprintln("boha: followed $hops redirect${if hops == 1 { "" } else { "s" }} to ${ask.url}") }
+    let plan: Plan = plan_for(ask, o)?
+    plan.requests = if duration_ns == NEVER { o.requests } else { NEVER - 1 }
+    plan.conns = o.connections
+    plan.threads = if o.worker_threads == 0 { std.tasks.Tasks.width() } else { o.worker_threads }
+    plan.rate = o.rate
+    plan.duration_ns = duration_ns
+    plan.timeout_ns = timeout_ns
+    plan.connect_timeout_ns = connect_timeout_ns
+    plan.drain = o.wait_ongoing_requests_after_deadline
+    plan.correct = o.latency_correction
+    if !o.no_tui && o.output_format == "text" && std.sys.Stdio.is_tty(1) { plan.live = ask.url.clone() }
+    let shown: bool = !plan.live.is_empty()
+    let r: Report = run_plan(move plan)
+    if shown { std.sys.Stdio.write_out("\n")? }
     std.sys.Stdio.write_out(if o.output_format == "json" { render_json(r) } else { render(r) })?
+    if o.output_format == "text" && !r.tally.redirect.is_empty() {
+        std.sys.Stdio.write_out("\nThis page forwards to ${r.tally.redirect}\nAdd -r 5 to test the page it leads to.\n")?
+    }
     if r.tally.hist.count == 0 { 1 } else { 0 }
 }
 
@@ -314,13 +382,25 @@ test "addresses become targets" {
 }
 
 test "requests carry the method, headers and body asked for" {
-    assert sent_for("http://a.test/x", "GET", [], .None)? == "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nUser-Agent: boha/0.2\r\n\r\n"
+    assert sent_for("http://a.test/x", "GET", [], .None)? == "GET /x HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nUser-Agent: boha/0.3\r\n\r\n"
     let post: str = sent_for("http://a.test/x", "POST", ["host:  b.test ", "X-Two: 2:3", "ACCEPT: text/html"], .Some("hi"))?
-    assert post == "POST /x HTTP/1.1\r\nUser-Agent: boha/0.2\r\nhost: b.test\r\nX-Two: 2:3\r\nACCEPT: text/html\r\nContent-Length: 2\r\n\r\nhi"
+    assert post == "POST /x HTTP/1.1\r\nUser-Agent: boha/0.3\r\nhost: b.test\r\nX-Two: 2:3\r\nACCEPT: text/html\r\nContent-Length: 2\r\n\r\nhi"
     for bad in ["no colon", ": empty", "a b: c", "x: 1\r\ny: 2", "Content-Length: 9"] {
         assert (try sent_for("http://a.test/", "GET", [bad.clone()], .None)) is .Err
     }
     assert (try sent_for("http://a.test/", "GE T", [], .None)) is .Err
+}
+
+test "redirects lead where a browser would go, without the login" {
+    let ask = Ask { url: "https://a.test/x/y?q=1", method: "POST", headers: ["Authorization: s", "X-A: 1", "Content-Type: t"], body: .Some(std.bytes.of_str("hi")) }
+    let near: Ask = follow(ask, 307, "../z#top")?
+    assert near.url == "https://a.test/z" && near.method == "POST" && near.headers.len() == 3 && near.body is .Some
+    let get: Ask = follow(ask, 302, "/z")?
+    assert get.method == "GET" && get.body is .None && get.headers == ["Authorization: s", "X-A: 1"]
+    for away in ["https://b.test/", "http://a.test/", "https://a.test:444/", "//b.test/"] {
+        assert follow(ask, 308, away)?.headers == ["X-A: 1", "Content-Type: t"]
+    }
+    assert (try follow(ask, 301, "ftp://a.test/")) is .Err
 }
 
 test "lengths of time" {

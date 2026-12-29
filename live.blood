@@ -1,0 +1,189 @@
+/// The live screen: what the run looks like so far, redrawn ten times a second. Threads only copy
+/// their tables here now and then; a task of its own does the drawing.
+namespace boha
+
+pub const TICK_NS: u64 = 100000000
+priv const WIDTH: u64 = 72
+priv const ROWS: u64 = 8
+/// How many lines one frame takes, so the next can be drawn over it.
+priv const FRAME_LINES: u64 = 25
+
+/// What each thread last shared.
+pub struct Board {
+    pub hists: Vec<Hist>
+    pub errors: Vec<u64>
+}
+
+pub fn board_new(threads: u64) -> Board {
+    let b = Board { hists: [], errors: Vec.filled<u64>(threads, 0) }
+    for _ in 0..threads { b.hists.push(hist_new()) }
+    b
+}
+
+/// One moment of the run, ready to draw.
+pub struct Frame {
+    pub title: str
+    pub elapsed_ns: u64
+    /// How far along the run is, from 0 to 1.
+    pub part: f64
+    pub done: u64
+    pub errors: u64
+    /// Requests per second in each tick so far, newest last.
+    pub speeds: Vec<f64>
+    /// Response times since the last tick.
+    pub recent: Hist
+    /// This program's own memory in bytes, or 0 when unknown.
+    pub memory: u64
+}
+
+/// `1234567` as `1,234,567`.
+pub fn commas(n: u64) -> str {
+    let digits: str = "$n"
+    let out: str = ""
+    let len: u64 = digits.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn again(piece: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0..times { out.push(piece) }
+    out
+}
+
+/// Pads `text`, which must be plain ASCII, to `width`.
+priv fn pad(text: str, width: u64) -> str {
+    if text.len() >= width { return text.clone() }
+    "$text${again(" ", width - text.len())}"
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    if text.len() >= width { return text.clone() }
+    "${again(" ", width - text.len())}$text"
+}
+
+/// A bar `width` cells long at `part` full, in eighths of a cell.
+priv fn bar(part: f64, width: u64) -> str {
+    let p: f64 = if part < 0.0 { 0.0 } else if part > 1.0 { 1.0 } else { part }
+    let eighths: u64 = (p * (width * 8).to_f64()).to_u64()
+    let out: str = again("█", eighths / 8)
+    let steps: Vec<str> = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    let rest: u64 = eighths % 8
+    if rest > 0 { out.push(steps[rest]) }
+    let used: u64 = eighths / 8 + (if rest > 0 { 1u64 } else { 0u64 })
+    out.push(again(" ", width - used))
+    out
+}
+
+/// The edges of the response-time rows, in nanoseconds.
+priv const EDGES: [u64; 7] = [50000, 100000, 250000, 1000000, 5000000, 25000000, 100000000]
+priv const EDGE_NAMES: [str; 8] = ["under 0.05 ms", "0.05 to 0.1 ms", "0.1 to 0.25 ms", "0.25 to 1 ms", "1 to 5 ms", "5 to 25 ms", "25 to 100 ms", "over 100 ms"]
+
+/// Draws one frame, `FRAME_LINES` lines long.
+pub fn draw(f: Frame) -> str {
+    let s: str = ""
+    let eol: str = "\u{1b}[K\n"
+    let time: str = "${std.text.fmt_f64_fixed(f.elapsed_ns.to_f64() / 1000000000.0, 1)} s"
+    let room: u64 = WIDTH - 8 - time.len()
+    let shown: str = if f.title.len() > room { "...${f.title[f.title.len() - (room - 3)..f.title.len()]}" } else { f.title.clone() }
+    s.push("\u{1b}[1;31m boha\u{1b}[0m  ${pad(shown, room)} \u{1b}[2m$time\u{1b}[0m$eol")
+    s.push(" \u{1b}[31m${bar(f.part, WIDTH - 6)}\u{1b}[0m ${pad_left("${(f.part * 100.0).to_u64()}%", 4)}$eol$eol")
+    let speed: f64 = if f.speeds.is_empty() { 0.0 } else { f.speeds[f.speeds.len() - 1] }
+    s.push("  \u{1b}[2m${pad("REQUESTS/S", 18)}${pad("DONE", 18)}${pad("ERRORS", 14)}${pad("MEMORY", 14)}\u{1b}[0m$eol")
+    let mem: str = if f.memory == 0 { "-" } else { "${std.text.fmt_f64_fixed(f.memory.to_f64() / 1048576.0, 1)} MB" }
+    let red: str = if f.errors > 0 { "\u{1b}[1;31m" } else { "\u{1b}[1m" }
+    s.push("  \u{1b}[1;32m${pad(commas(speed.to_u64()), 18)}\u{1b}[0m\u{1b}[1m${pad(commas(f.done), 18)}\u{1b}[0m$red${pad(commas(f.errors), 14)}\u{1b}[0m\u{1b}[1;36m${pad(mem, 14)}\u{1b}[0m$eol$eol")
+
+    // One column a tick, the newest at the right.
+    let from: u64 = if f.speeds.len() > WIDTH - 2 { f.speeds.len() - (WIDTH - 2) } else { 0 }
+    let top: f64 = 1.0
+    for i in from..f.speeds.len() { if f.speeds[i] > top { top = f.speeds[i] } }
+    s.push("  \u{1b}[2mRequests per second, last ${std.text.fmt_f64_fixed((WIDTH - 2).to_f64() / 10.0, 0)} s (top ${commas(top.to_u64())})\u{1b}[0m$eol")
+    let blocks: Vec<str> = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    for row in 0..ROWS {
+        s.push("  \u{1b}[32m")
+        let floor: u64 = (ROWS - 1 - row) * 8
+        for i in from..f.speeds.len() {
+            let h: u64 = (f.speeds[i] / top * (ROWS * 8).to_f64()).to_u64()
+            s.push(blocks[if h <= floor { 0 } else { std.num.min<u64>(h - floor, 8) }])
+        }
+        s.push("\u{1b}[0m$eol")
+    }
+    s.push(eol)
+    let n: u64 = f.recent.count
+    s.push("  \u{1b}[2mResponse times now   half within ${ms(hist_at(f.recent, 50000))}, 99% within ${ms(hist_at(f.recent, 99000))}\u{1b}[0m$eol")
+    let counts: [u64; 8] = hist_split(f.recent, EDGES)
+    for i in 0u64..8 {
+        let part: f64 = if n == 0 { 0.0 } else { counts[i].to_f64() / n.to_f64() }
+        s.push("  ${pad(EDGE_NAMES[i], 15)} \u{1b}[36m${bar(part, WIDTH - 26)}\u{1b}[0m ${pad_left("${std.text.fmt_f64_fixed(part * 100.0, 1)}%", 6)}$eol")
+    }
+    s
+}
+
+/// This program's memory, from Linux; 0 anywhere else.
+priv fn memory_now() -> u64 needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read("/proc/self/statm") catch { _ => return 0 }
+    let at: u64 = std.bytes.find_byte(raw.view_of(), 0, raw.len(), ' ') + 1
+    if at >= raw.len() { return 0 }
+    (std.bytes.parse_u64(raw.view_of(), 10, mut at) catch { _ => return 0 }) * 4096
+}
+
+/// Redraws every tick until `over` is told the run has ended, then once more.
+pub fn show_live(title: str, requests: u64, duration_ns: u64, begin: u64, board: std.sync.Mutex<Board>, over: std.sync.WaitFlag)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
+    let before: Hist = hist_new()
+    let speeds: Vec<f64> = []
+    let last: u64 = begin
+    let first: bool = true
+    loop {
+        let ended: bool = over.wait_timeout(TICK_NS)
+        let now: u64 = std.sys.Clock.now()
+        let total: Hist = hist_new()
+        let errors: u64 = 0
+        board.with { mut b =>
+            for h in b.hists { hist_merge(mut total, h) }
+            for e in b.errors { errors += e }
+        }
+        let recent: Hist = hist_since(total, before)
+        let gap: u64 = now - last
+        // The last, short tick would draw a misleading speed.
+        if !ended && gap > 0 { speeds.push(recent.count.to_f64() * 1000000000.0 / gap.to_f64()) }
+        let elapsed_ns: u64 = now - begin
+        let done: u64 = total.count + errors
+        let part: f64 = if duration_ns != NEVER { elapsed_ns.to_f64() / duration_ns.to_f64() } else { done.to_f64() / requests.to_f64() }
+        let f = Frame { title: title.clone(), elapsed_ns, part: if part > 1.0 || ended { 1.0 } else { part }, done, errors, speeds: speeds.clone(), recent: if ended { hist_since(total, hist_new()) } else { hist_since(total, before) }, memory: memory_now() }
+        let up: str = if first { "" } else { "\u{1b}[${FRAME_LINES}F" }
+        std.sys.Stdio.write_out("$up${draw(f)}") ?? ()
+        first = false
+        last = now
+        before = move total
+        if ended { return }
+    }
+}
+
+test "numbers get commas" {
+    assert commas(0) == "0" && commas(999) == "999" && commas(1000) == "1,000" && commas(12345678) == "12,345,678"
+}
+
+priv fn lines_in(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) { if b == '\n' { n += 1 } }
+    n
+}
+
+test "every frame has the same number of lines" {
+    let h: Hist = hist_new()
+    let f = Frame { title: "http://a.test/", elapsed_ns: 1, part: 0.0, done: 0, errors: 0, speeds: [], recent: move h, memory: 0 }
+    assert lines_in(draw(f)) == FRAME_LINES
+    let h: Hist = hist_new()
+    for i in 1u64..5000 { hist_add(mut h, i * 40000) }
+    let speeds: Vec<f64> = []
+    for i in 0u64..300 { speeds.push(i.to_f64() * 1000.0) }
+    let long: str = "http://a.test/${again("x", 300)}"
+    let f = Frame { title: long, elapsed_ns: 90000000000, part: 0.5, done: 123456789, errors: 7, speeds, recent: move h, memory: 4194304 }
+    assert lines_in(draw(f)) == FRAME_LINES
+}

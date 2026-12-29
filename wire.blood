@@ -19,6 +19,8 @@ pub struct Reply {
     pub status: u64 = 0
     pub body: u64 = 0
     pub close: bool = false
+    /// The Location of a redirect.
+    pub location: Vec<u8> = []
     priv left: u64 = 0
     /// Whether the reply has no body whatever its head says, as for HEAD.
     priv no_body: bool = false
@@ -33,6 +35,7 @@ pub enum Step {
 
 pub fn reply_reset(mut r: Reply, no_body: bool) {
     r.no_body = no_body
+    if r.location.len() > 0 { r.location.clear() }
     r.phase = .Head
     r.status = 0
     r.body = 0
@@ -88,6 +91,9 @@ priv fn read_head(mut r: Reply, buf: [u8], end: u64) -> Step {
             if p != eol { return .Bad }
             if length is .Some(prev) && prev != n { return .Bad }
             length = .Some(n)
+        } else if name_len == 8 && r.status >= 300 && r.status < 400 && std.bytes.eq_ignore_ascii_case(buf, at, colon, "location") {
+            r.location.clear()
+            r.location.push_bytes(buf[v..eol])
         } else if name_len == 17 && std.bytes.eq_ignore_ascii_case(buf, at, colon, "transfer-encoding") {
             if has_token(buf, v, eol, "chunked") { chunked = true }
         } else if name_len == 10 && std.bytes.eq_ignore_ascii_case(buf, at, colon, "connection") {

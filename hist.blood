@@ -48,6 +48,38 @@ pub fn hist_merge(mut into: Hist, from: Hist) {
     if from.max > into.max { into.max = from.max }
 }
 
+/// Makes `into` a copy of `from` without allocating.
+pub fn hist_copy(mut into: Hist, from: Hist) {
+    for i in 0..BUCKETS { into.buckets[i] = from.buckets[i] }
+    into.count = from.count
+    into.sum = from.sum
+    into.min = from.min
+    into.max = from.max
+}
+
+/// What `now` holds that `before`, an earlier copy of it, did not. Its fastest and slowest are
+/// those of the whole run.
+pub fn hist_since(now: Hist, before: Hist) -> Hist {
+    let h: Hist = hist_new()
+    for i in 0..BUCKETS { h.buckets[i] = now.buckets[i] - before.buckets[i] }
+    h.count = now.count - before.count
+    h.sum = now.sum - before.sum
+    h.min = now.min
+    h.max = now.max
+    h
+}
+
+/// How many values fall below each edge and above the one before it; the last is the rest.
+pub fn hist_split(h: Hist, edges: [u64; 7]) -> [u64; 8] {
+    let out: [u64; 8] = [0; 8]
+    let row: u64 = 0
+    for i in 0..BUCKETS {
+        while row < 7 && value_of(i) >= edges[row] { row += 1 }
+        out[row] += h.buckets[i]
+    }
+    out
+}
+
 /// The value at `per_100k` / 100000 of the way through, indexed the way oha does it.
 pub fn hist_at(h: Hist, per_100k: u64) -> u64 {
     if h.count == 0 { return 0 }

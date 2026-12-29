@@ -37,6 +37,8 @@ pub struct Plan {
     pub connect_timeout_ns: u64 = 5000000000
     /// Whether to let running requests finish once `duration_ns` is up.
     pub drain: bool = false
+    /// What to call the run on the live screen, or empty for no live screen.
+    pub live: str = ""
     /// Whether to time each request from when it was due, not from when it was sent.
     pub correct: bool = false
 }
@@ -58,6 +60,8 @@ pub struct Tally {
     pub bad_errors: u64 = 0
     pub timeout_errors: u64 = 0
     pub tls_errors: u64 = 0
+    /// Where the first redirect pointed.
+    pub redirect: str = ""
     /// What the first TLS failure said.
     pub tls_note: str = ""
     /// Requests still running when time was up. Not errors.
@@ -86,6 +90,7 @@ priv fn tally_merge(mut into: Tally, from: Tally) {
     into.timeout_errors += from.timeout_errors
     into.cut_off += from.cut_off
     into.tls_errors += from.tls_errors
+    if into.redirect.is_empty() { into.redirect = from.redirect.clone() }
     if into.tls_note.is_empty() { into.tls_note = from.tls_note.clone() }
 }
 
@@ -336,6 +341,7 @@ priv fn finish(mut conn: Conn, mut out: Tally) needs { std.sys.Clock } {
     hist_add(mut out.hist, if now > conn.started { now - conn.started } else { 0 })
     out.status[conn.reply.status] += 1
     out.bytes += conn.reply.body
+    if conn.reply.location.len() > 0 && out.redirect.is_empty() { out.redirect = std.text.from_utf8(conn.reply.location.clone()) ?? "" }
     conn.busy = false
 }
 
@@ -451,7 +457,7 @@ priv fn read_some(tx: std.bytes.Bytes, slot: u64, fd: std.os.Fd, mut conn: Conn,
     if conn.out.len() > 0 { flush(tx, slot, fd, mut conn, mut poller, mut out) }
 }
 
-priv fn run_thread(run: Clocked, share: u64, claimed: std.sync.Atomic<u64>) -> Tally
+priv fn run_thread(run: Clocked, me: u64, share: u64, claimed: std.sync.Atomic<u64>, board: std.sync.Mutex<Board>) -> Tally
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sched }
 {
     let out: Tally = tally_new()
@@ -505,6 +511,7 @@ priv fn run_thread(run: Clocked, share: u64, claimed: std.sync.Atomic<u64>) -> T
     // No request can expire sooner than this after it begins.
     let shortest: u64 = std.num.min<u64>(run.plan.timeout_ns, run.plan.connect_timeout_ns)
     let next_scan: u64 = add_time(std.sys.Clock.now(), shortest)
+    let share_at: u64 = if run.plan.live.is_empty() { NEVER } else { 0 }
     let spin_ns: u64 = 20000
     // Every reply waits for a whole TLS handshake, which is never quick.
     let hopeless: bool = run.plan.one_shot && client is .Some
@@ -535,6 +542,13 @@ priv fn run_thread(run: Clocked, share: u64, claimed: std.sync.Atomic<u64>) -> T
             }
             now = std.sys.Clock.now()
         }
+        if now >= share_at {
+            share_at = now + TICK_NS / 2
+            board.with { mut b =>
+                hist_copy(mut b.hists[me], out.hist)
+                b.errors[me] = tally_errors(out)
+            }
+        }
         let live: u64 = slots - idle_len
         if live == 0 && spent { break }
         if now >= run.deadline {
@@ -547,7 +561,7 @@ priv fn run_thread(run: Clocked, share: u64, claimed: std.sync.Atomic<u64>) -> T
             }
             if live == 0 { break }
         }
-        let wake: u64 = std.num.min<u64>(next_scan, ticket ?? NEVER)
+        let wake: u64 = std.num.min<u64>(std.num.min<u64>(next_scan, share_at), ticket ?? NEVER)
         if !spent { wake = std.num.min<u64>(wake, run.deadline) }
         if spent && !run.plan.drain { wake = std.num.min<u64>(wake, run.deadline) }
         let pause: Option<u64> = if wake == NEVER { .None } else { .Some(if wake > now { wake - now } else { 0 }) }
@@ -632,7 +646,7 @@ priv fn run_thread(run: Clocked, share: u64, claimed: std.sync.Atomic<u64>) -> T
 
 /// Runs the whole plan and merges what every thread saw.
 pub fn run_plan(move plan: Plan) -> Report
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Sched }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Sched }
 {
     let conns: u64 = std.num.min<u64>(plan.conns, plan.requests)
     let threads: u64 = std.num.max<u64>(1, std.num.min<u64>(plan.threads, conns))
@@ -640,21 +654,39 @@ pub fn run_plan(move plan: Plan) -> Report
     let begin: u64 = std.sys.Clock.now()
     let deadline: u64 = add_time(begin, plan.duration_ns)
     let run = Clocked { plan: move plan, begin, deadline }
+    let board: std.sync.Mutex<Board> = std.sync.Mutex.new(board_new(threads))
+    let over = std.sync.WaitFlag.new()
+    let ended: u64 = begin
     let total: Tally = scope {
+        let screen: Option<std.tasks.Task<(), std.tasks.NoError>> = if run.plan.live.is_empty() {
+            .None
+        } else {
+            .Some(fork { show_live(run.plan.live, run.plan.requests, run.plan.duration_ns, begin, board, over) })
+        }
         let jobs: Vec<std.tasks.Task<Tally, std.tasks.NoError>> = Vec.new()
         for t in 1..threads {
             let share: u64 = conns / threads + (if t < conns % threads { 1u64 } else { 0u64 })
-            jobs.push(fork { run_thread(run, share, claimed) })
+            jobs.push(fork { run_thread(run, t, share, claimed, board) })
         }
         let first: u64 = conns / threads + (if conns % threads > 0 { 1u64 } else { 0u64 })
-        let sum: Tally = run_thread(run, first, claimed)
+        let sum: Tally = run_thread(run, 0, first, claimed, board)
         for job in move jobs {
             let part: Tally = job.join_ok()
             tally_merge(mut sum, part)
         }
+        ended = std.sys.Clock.now()
+        board.with { mut b =>
+            for t in 1..threads { hist_copy(mut b.hists[t], hist_new()); b.errors[t] = 0 }
+            hist_copy(mut b.hists[0], sum.hist)
+            b.errors[0] = tally_errors(sum)
+        }
+        over.notify_all()
+        if move screen is .Some(job) { job.join_ok() }
         sum
     }
-    let elapsed_ns: u64 = std.sys.Clock.now() - begin
+    let _ = std.sync.Mutex.into_inner(move board)
+    std.sync.WaitFlag.close(move over)
+    let elapsed_ns: u64 = ended - begin
     let Clocked { plan: done, .. } = move run
     let Plan { secure, .. } = move done
     if move secure is .Some(s) {
