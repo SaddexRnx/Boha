@@ -93,6 +93,25 @@ above it.
 | 10 million, HTTP | **4.2 MB** | 1,814.6 MB |
 | 500,000, HTTPS | **4.5 MB** | 164.8 MB |
 
+### Against other load testers
+
+Requests per second with 50 connections, medians of 5 rounds (3 for HTTPS). Memory is from the first column.
+
+| Tool | HTTP, 2-byte page | HTTP, 10 KB page | HTTPS, 2-byte page | Memory |
+|---|---:|---:|---:|---:|
+| **boha** | **311,258** | **148,531** | **187,952** | **4.0 MB** |
+| wrk 4.1.0 | 251,234 | 134,225 | 180,908 | 5.7 MB |
+| ab 2.3 | 189,044 | 123,085 | 103,849 | 65 MB |
+| oha 1.17.0 | 181,148 | 140,036 | 160,475 | 258 MB |
+| bombardier 1.2.6 | 175,804 | 133,826 | 165,863 | 9.1 MB |
+| hey | 45,483 | 41,821 | 43,870 | 90 MB |
+| k6 1.4.0 | 28,761 | 23,098 | 27,231 | 97 MB |
+
+**boha and wrk are level on speed.** In longer head-to-head rounds the gap was small enough to be luck: boha won
+10 of 25 on the 2-byte page and 10 of 15 on the 10 KB page. boha is ahead of the other five here and used the least
+memory of all seven. k6 runs test scripts, so it does more work for each request. These runs are from a different
+session than the oha tables, so the numbers differ a little.
+
 ### Response times
 
 At a steady 20,000 requests per second, the typical range over three 4-second runs each:
@@ -222,6 +241,10 @@ blood build boha.main -o boha
 
 **Safety first:** don't send real passwords or keys through boha. Its HTTPS code comes from Blood, which is
 still experimental, and we changed parts of it. No security expert has checked either.
+
+We also attacked boha with servers that send broken, random or endless replies: 135,000 of them, on a build that
+checks every memory access. It never crashed, never lost count and had no memory errors. That covers bugs in reading
+replies. It can't replace an expert review of the encryption.
 
 | Not supported yet | What it means for you |
 |---|---|

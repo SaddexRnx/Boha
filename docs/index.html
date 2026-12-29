@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>boha: a fast load tester for web servers</title>
+<meta name="description" content="boha is a fast load tester for web servers. 10 million requests in 4 MB of memory. The core of oha, rebuilt in Blood.">
+<meta name="theme-color" content="#080304">
+<link rel="canonical" href="https://boha.sdxrnx.xyz/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://boha.sdxrnx.xyz/">
+<meta property="og:title" content="boha: a fast load tester for web servers">
+<meta property="og:description" content="boha is a fast load tester for web servers. 10 million requests in 4 MB of memory. The core of oha, rebuilt in Blood.">
+<meta property="og:image" content="https://boha.sdxrnx.xyz/logo/banner.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="logo/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="logo/icon.png">
+<link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="pad top">
+<a href="#top" aria-label="boha home"><svg class="mark" viewBox="0 -60 848 360" aria-hidden="true"><g fill-rule="evenodd"><path class="lb" transform="translate(0 0)" d="M0 -60C24.0 70.0 76.7 80.2 140.7 108.6A100 100 0 1 1 0 200ZM60 200a40 40 0 1 0 80 0a40 40 0 1 0 -80 0Z"/><path class="lo" transform="translate(216 0)" d="M0 200a100 100 0 1 1 200 0a100 100 0 1 1 -200 0ZM60 200a40 40 0 1 0 80 0a40 40 0 1 0 -80 0Z"/><path class="lo" transform="translate(432 0)" d="M0 -60C24.0 70.0 76.7 80.2 140.7 108.6A100 100 0 0 1 200 200V300H140V200a40 40 0 0 0 -80 0V300H0Z"/><path class="lo" transform="translate(648 0)" d="M200 300H100A100 100 0 1 1 200 200ZM60 200a40 40 0 1 0 80 0a40 40 0 1 0 -80 0Z"/></g></svg></a>
+<nav aria-label="Main"><a href="#benchmarks">Benchmarks</a><a href="#engine">Engine</a><a href="#good-to-know">Good to know</a><a class="gh" href="https://github.com/SaddexRnx/Boha">GitHub</a></nav>
+</header>
+<main id="top">
+<div class="stage"><canvas role="img" aria-label="Thousands of requests streaming into boha and leaving as one steady line"></canvas></div>
+<section class="pad hero">
+<div><h1>10 million HTTP requests in 4&nbsp;MB of memory</h1>
+<p class="lead">boha sends your web server thousands of pretend visitors, then tells you how it coped. It’s the core of <a href="https://github.com/hatoo/oha">oha</a>, rebuilt from Rust in <a href="https://github.com/anomalyco/blood">Blood</a>, and its memory stays flat however long you run it.</p></div>
+<p class="cta"><a class="btn red" href="#install">Get started</a><a class="btn" href="#race">Watch it race oha</a></p>
+</section>
+<section class="pad split live">
+<figure class="win term"><figcaption>boha -n 3000000 -c 50 http://127.0.0.1:9300/</figcaption><pre tabindex="0"><span class="r b"> boha</span><span class="w">  http://127.0.0.1:9300/                                      7.4 s</span>
+<span class="w"> </span><span class="r">███████████████████████████████████████████▏                      </span><span class="w">  65%</span>
+
+<span class="w">  REQUESTS/S        DONE              ERRORS        MEMORY</span>
+<span class="w">  </span><span class="g b">236,109           </span><span class="w b">1,962,361         0             </span><span class="c b">4.8 MB</span>
+
+<span class="w">  Requests per second, last 7 s (top 334,260)</span>
+<span class="w">  </span><span class="g">                                   █</span>
+<span class="w">  </span><span class="g">▆▅▄▅▄▄▅▄▄▃▄▃▄▅▄▃▄▆▆▅▅▄▅▅▆    ▄▄▄▃▃ █▃▃▄▄▃▃        ▃▂▃▃▃▂▂▄▄▃▃▃▁▂▁</span>
+<span class="w">  </span><span class="g">█████████████████████████▅  ██████ ███████▆▆▆▆▇▆▆████████████████▇▄▄▃▅</span>
+<span class="w">  </span><span class="g">██████████████████████████▇▆██████▇███████████████████████████████████</span>
+<span class="w">  </span><span class="g">██████████████████████████████████████████████████████████████████████</span>
+<span class="w">  </span><span class="g">██████████████████████████████████████████████████████████████████████</span>
+<span class="w">  </span><span class="g">██████████████████████████████████████████████████████████████████████</span>
+<span class="w">  </span><span class="g">██████████████████████████████████████████████████████████████████████</span>
+
+<span class="w">  Response times now   half within 0.0735 ms, 99% within 2.4330 ms</span>
+<span class="w">  under 0.05 ms   </span><span class="c">██▊                                           </span><span class="w">   6.2%</span>
+<span class="w">  0.05 to 0.1 ms  </span><span class="c">███████████████████████████████████           </span><span class="w">  76.3%</span>
+<span class="w">  0.1 to 0.25 ms  </span><span class="c">███▌                                          </span><span class="w">   7.8%</span>
+<span class="w">  0.25 to 1 ms    </span><span class="c">█▌                                            </span><span class="w">   3.3%</span>
+<span class="w">  1 to 5 ms       </span><span class="c">██▉                                           </span><span class="w">   6.4%</span>
+<span class="w">  5 to 25 ms      </span><span class="c">                                              </span><span class="w">   0.0%</span>
+<span class="w">  25 to 100 ms    </span><span class="c">                                              </span><span class="w">   0.0%</span>
+<span class="w">  over 100 ms     </span><span class="c">                                              </span><span class="w">   0.0%</span></pre></figure>
+<div><h2>Watch your server take the load</h2><p>Throughput, errors and response times, redrawn ten times a second. This is a real run, two thirds of the way through 3 million requests.</p></div>
+</section>
+<section class="pad band" id="benchmarks">
+<h2>Benchmarks</h2>
+<p class="intro">Requests per second against nginx with 50 connections. Higher is better, except memory.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="boha against six other load testers"><table><thead><tr><th scope="col">Tool</th><th scope="col">HTTP, tiny page</th><th scope="col">HTTP, 10 KB</th><th scope="col">HTTPS, tiny page</th><th scope="col">Memory</th></tr></thead><tbody>
+<tr class=me><th scope="row">boha</th><td>311,258</td><td>148,531</td><td>187,952</td><td>4.0 MB</td></tr>
+<tr><th scope="row">wrk</th><td>251,234</td><td>134,225</td><td>180,908</td><td>5.7 MB</td></tr>
+<tr><th scope="row">ab</th><td>189,044</td><td>123,085</td><td>103,849</td><td>65 MB</td></tr>
+<tr><th scope="row">oha</th><td>181,148</td><td>140,036</td><td>160,475</td><td>258 MB</td></tr>
+<tr><th scope="row">bombardier</th><td>175,804</td><td>133,826</td><td>165,863</td><td>9.1 MB</td></tr>
+<tr><th scope="row">hey</th><td>45,483</td><td>41,821</td><td>43,870</td><td>90 MB</td></tr>
+<tr><th scope="row">k6</th><td>28,761</td><td>23,098</td><td>27,231</td><td>97 MB</td></tr>
+</tbody></table></div>
+<p class="note"><b>boha and wrk are level on speed.</b> We raced those two again, back to back, and the gap was small enough to be luck. boha is ahead of the other five here, and used the least memory of all seven. k6 runs test scripts, so it does more work for each request.</p>
+<h3>Closer look: boha and oha</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="boha against oha"><table><thead><tr><th scope="col">Test</th><th scope="col">boha</th><th scope="col">oha 1.17.0</th><th scope="col">Difference</th></tr></thead><tbody>
+<tr><th scope="row">Memory, 10 million requests</th><td>4.2 MB</td><td>1,814.6 MB</td><td>432× less</td></tr>
+<tr><th scope="row">HTTP, 2-byte page</th><td>276,557</td><td>163,941</td><td>+69%</td></tr>
+<tr><th scope="row">HTTP, 10 KB page</th><td>142,895</td><td>131,361</td><td>+9%</td></tr>
+<tr><th scope="row">HTTPS, 2-byte page</th><td>170,143</td><td>129,554</td><td>+31%</td></tr>
+<tr><th scope="row">HTTPS, 10 KB page</th><td>108,377</td><td>70,254</td><td>+54%</td></tr>
+<tr><th scope="row">HTTPS, new connection each time</th><td>5,262</td><td>5,013</td><td>+5%</td></tr>
+<tr><th scope="row">Python asyncio server</th><td>134,780</td><td>71,450</td><td>+89%</td></tr>
+</tbody></table></div>
+<p class="note">All of this ran on one 2-core Linux VM, with the server on the same machine. The two tables come from separate runs, so their numbers differ a little. Your hardware will give different numbers. <a href="https://github.com/SaddexRnx/Boha/tree/main/bench">Run the tests yourself</a>.</p>
+</section>
+<section class="pad race" id="race">
+<h2>The race</h2>
+<p class="intro">3 million requests each, at real speed. boha finished in 12.2 seconds using 5 MB. oha took 22.0 seconds and 444 MB.</p>
+<video controls muted playsinline preload="none" poster="race.jpg" width="1200" height="508"><source src="race.mp4" type="video/mp4"></video>
+</section>
+<section class="pad engine" id="engine">
+<div class="split"><div><h2>A histogram, not a log</h2><p>oha keeps a record of every request until the run ends. boha adds each response time to one of 7,424 buckets and moves on, so 10 requests and 10 billion take the same memory.</p></div><figure class="win "><figcaption>hist.blood</figcaption><pre tabindex="0"><span class="m">/// Exact below 128 ns, then 128 buckets</span>
+<span class="m">/// per power of two.</span>
+<span class="k">priv</span> <span class="k">fn</span> bucket_of(v: <span class="t">u64</span>) -&gt; <span class="t">u64</span> {
+    <span class="k">if</span> v &lt; SUB { <span class="k">return</span> v }
+    <span class="k">let</span> shift: <span class="t">u64</span> = <span class="n">63</span> - std.<span class="t">u64</span>.leading_zeros(v) - SUB_BITS
+    (shift + <span class="n">1</span>) * SUB + ((v &gt;&gt; shift) - SUB)
+}
+
+<span class="k">pub</span> <span class="k">fn</span> hist_add(<span class="k">mut</span> h: <span class="t">Hist</span>, v: <span class="t">u64</span>) {
+    h.buckets[bucket_of(v)] += <span class="n">1</span>
+    h.count += <span class="n">1</span>
+    h.sum += v
+}</pre></figure></div>
+<div class="split flip"><div><h2>One counter is the whole schedule</h2><p>With a rate limit, request i is due at i ÷ rate. Threads take the next number from a shared counter, so there’s no queue to grow.</p></div><figure class="win "><figcaption>engine.blood</figcaption><pre tabindex="0"><span class="m">/// When request `i` is due.</span>
+<span class="k">priv</span> <span class="k">fn</span> due_at(begin: <span class="t">u64</span>, i: <span class="t">u64</span>, rate: <span class="t">u64</span>) -&gt; <span class="t">u64</span> {
+    begin + i / rate * <span class="n">1000000000</span>
+          + i % rate * <span class="n">1000000000</span> / rate
+}</pre></figure></div>
+</section>
+<section class="pad band" id="good-to-know">
+<h2>Good to know before you use it</h2>
+<div class="safety"><h3>Use fake data over HTTPS</h3><p>Don’t send real passwords or keys through boha. Its encryption code comes from Blood, which is still experimental, and we changed parts of it. It passes our tests, but no independent security expert has checked it.</p></div>
+<h3>What’s not there yet</h3>
+<dl>
+<div><dt>Older HTTPS (TLS 1.2)</dt><dd>Sites without the newer TLS 1.3 can’t be tested.</dd></div>
+<div><dt>HTTP/2 and HTTP/3</dt><dd>boha uses HTTP/1.1, which nearly every site accepts.</dd></div>
+<div><dt>Waves of traffic</dt><dd>You can set a steady rate, but not bursts.</dd></div>
+<div><dt>Skipping certificate checks</dt><dd>For your own test server, pass its certificate with <code>--cacert</code>.</dd></div>
+<div><dt>Reusing HTTPS sessions</dt><dd>Every new connection does the full handshake, like a first-time visitor.</dd></div>
+<div><dt>Windows</dt><dd>Not tested. It runs on Linux and macOS, and speed was only measured on Linux.</dd></div>
+</dl>
+<p class="note">Need one of these today? <a href="https://github.com/hatoo/oha">oha</a> does more than boha.</p>
+</section>
+<section class="pad install" id="install">
+<div><h2>Run it on your server</h2><p>The Linux program is included. On macOS, build it from the source. Only test servers you own.</p></div>
+<div><pre tabindex="0" id="commands">git clone https://github.com/SaddexRnx/Boha
+cd Boha
+./boha-linux-x64 -n 10000 -c 50 http://localhost:3000/</pre><button type="button" id="copy">Copy commands</button></div>
+</section>
+</main>
+<footer class="pad"><p>Built on <a href="https://github.com/anomalyco/blood">Blood</a> by Anomaly and inspired by <a href="https://github.com/hatoo/oha">oha</a> by hatoo. boha is independent of both. MIT licence.</p><p>This site has no trackers, cookies or outside scripts.</p></footer>
+</body>
+</html>
