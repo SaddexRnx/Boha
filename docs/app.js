@@ -1,32 +1,46 @@
 "use strict";
-const c = document.querySelector(".stage canvas"), g = c.getContext("2d");
+const stage = document.querySelector(".stage"), back = stage.querySelector("canvas");
+// Three sheets lie on top of each other: the background, the moving requests, and the logo.
+// Only the middle one is ever redrawn.
+const dots = document.createElement("canvas"), front = document.createElement("canvas");
+for (const sheet of [dots, front]) { sheet.setAttribute("aria-hidden", "true"); stage.append(sheet); }
+const g = dots.getContext("2d");
 const shapes = ["M0 -60C24.0 70.0 76.7 80.2 140.7 108.6A100 100 0 1 1 0 200ZM60 200a40 40 0 1 0 80 0a40 40 0 1 0 -80 0Z", "M0 200a100 100 0 1 1 200 0a100 100 0 1 1 -200 0ZM60 200a40 40 0 1 0 80 0a40 40 0 1 0 -80 0Z", "M0 -60C24.0 70.0 76.7 80.2 140.7 108.6A100 100 0 0 1 200 200V300H140V200a40 40 0 0 0 -80 0V300H0Z", "M200 300H100A100 100 0 1 1 200 200ZM60 200a40 40 0 1 0 80 0a40 40 0 1 0 -80 0Z"].map((d) => new Path2D(d));
 let seed = 7;
 const R = () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
 const lines = Array.from({ length: 420 }, () => ({ f: (R() + R() + R() + R() - 2) / 2, a: 0.04 + 0.16 * R() ** 3, h: R(), m: R(), n: R(), e: R(), p: R(), v: 0.1 + R() * 0.16, dot: R() < 0.7, w: 0.6 + R() * 0.8 }));
 const bez = (a, b, d, e, t) => { const u = 1 - t; return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * d + t * t * t * e; };
 const quiet = matchMedia("(prefers-reduced-motion: reduce)");
-let W = 0, H = 0, r = 1, back, front, moving = [], raf = 0, shown = true;
+const inks = ["255,236,228", "255,58,72", "190,14,38"];
+const STEPS = 240, TAIL = 5;
+let W = 0, H = 0, r = 1, wide = 0, moving = [[], [], []], raf = 0, shown = true;
 
-const layer = () => { const l = document.createElement("canvas"); l.width = c.width; l.height = c.height; const k = l.getContext("2d"); k.setTransform(r, 0, 0, r, 0, 0); return [l, k]; };
+const sheet = (canvas, w) => {
+  canvas.width = Math.round(w * r); canvas.height = Math.round(H * r);
+  const k = canvas.getContext("2d"); k.setTransform(r, 0, 0, r, 0, 0); return k;
+};
 
-// The background and the logo never change, so they are painted once and only the moving requests are redrawn.
+// Paints what never changes, and works out where each request will pass.
 function setup() {
-  W = c.clientWidth; H = c.clientHeight; r = Math.min(2, devicePixelRatio || 1);
+  W = stage.clientWidth; H = stage.clientHeight; r = Math.min(2, devicePixelRatio || 1);
   if (!W) return;
-  c.width = Math.round(W * r); c.height = Math.round(H * r);
   const S = Math.min(W * (W < 640 ? 0.6 : 0.44) / 848, H * 0.72 / 360), X = (W - 848 * S) / 2, Y = H * 0.5 - 120 * S, cy = Y + 200 * S;
-  let b, f; [back, b] = layer(); [front, f] = layer();
+  const b = sheet(back, W), f = sheet(front, W);
+  // Requests never get past the b, so their sheet ends there.
+  wide = Math.min(W, Math.ceil(X + 170 * S)); dots.style.width = `${wide}px`; sheet(dots, wide);
   b.fillStyle = "#080304"; b.fillRect(0, 0, W, H); b.globalCompositeOperation = "lighter";
   const glow = b.createRadialGradient(X + 100 * S, cy, 0, X + 100 * S, cy, W * 0.36);
   glow.addColorStop(0, "rgba(170,10,32,.42)"); glow.addColorStop(1, "rgba(0,0,0,0)"); b.fillStyle = glow; b.fillRect(0, 0, W, H);
-  moving = [];
+  moving = [[], [], []];
   for (const l of lines) {
     const x0 = -30, x1 = X + (30 + l.e * 130) * S, y0 = cy + l.f * H * 1.05, y1 = cy + l.f * 95 * S;
     const m1 = x0 + (x1 - x0) * (0.45 + l.m * 0.12), m2 = x0 + (x1 - x0) * (0.62 + l.n * 0.1);
-    const col = l.h > 0.82 ? "255,236,228" : l.h > 0.35 ? "255,58,72" : "190,14,38";
-    b.strokeStyle = `rgba(${col},${l.a})`; b.lineWidth = l.w; b.beginPath(); b.moveTo(x0, y0); b.bezierCurveTo(m1, y0, m2, y1, x1, y1); b.stroke();
-    if (l.dot) moving.push({ x0, x1, y0, y1, m1, m2, p: l.p, v: l.v, ink: [0, 1, 2, 3, 4].map((j) => `rgba(${col},${0.12 + j * 0.2})`) });
+    const kind = l.h > 0.82 ? 0 : l.h > 0.35 ? 1 : 2;
+    b.strokeStyle = `rgba(${inks[kind]},${l.a})`; b.lineWidth = l.w; b.beginPath(); b.moveTo(x0, y0); b.bezierCurveTo(m1, y0, m2, y1, x1, y1); b.stroke();
+    if (!l.dot) continue;
+    const path = new Float32Array(2 * STEPS + 2);
+    for (let i = 0; i <= STEPS; i++) { path[2 * i] = bez(x0, m1, m2, x1, i / STEPS); path[2 * i + 1] = bez(y0, y0, y1, y1, i / STEPS); }
+    moving[kind].push({ path, p: l.p, v: l.v });
   }
   const xe = X + 838 * S;
   for (const [w, a] of [[26, 0.05], [10, 0.12], [1.8, 1]]) {
@@ -41,24 +55,29 @@ function setup() {
     f.shadowColor = i ? "rgba(0,0,0,.7)" : "rgba(255,30,54,.6)"; f.shadowBlur = 40 * S * r; f.fillStyle = k; f.fill(p, "evenodd"); f.restore();
   });
 }
+const point = (path, t, how) => {
+  const at = Math.max(0, t) * STEPS, i = Math.min(STEPS - 1, at | 0), part = at - i;
+  g[how](path[2 * i] + (path[2 * i + 2] - path[2 * i]) * part, path[2 * i + 1] + (path[2 * i + 3] - path[2 * i + 1]) * part);
+};
+// Everything of one colour and brightness goes down in a single stroke: 15 strokes a frame, not 1,500.
 function draw(now) {
   if (!W) return;
-  g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "source-over"; g.drawImage(back, 0, 0);
-  g.setTransform(r, 0, 0, r, 0, 0); g.globalCompositeOperation = "lighter"; g.lineCap = "round";
-  for (const l of moving) {
-    const t = (l.p + now / 1000 * l.v) % 1;
-    for (let j = 0; j < 5; j++) {
-      const A = Math.max(0, t - 0.03 + j * 0.006), B = A + 0.006;
-      g.strokeStyle = l.ink[j]; g.lineWidth = 0.8 + j * 0.3; g.beginPath();
-      g.moveTo(bez(l.x0, l.m1, l.m2, l.x1, A), bez(l.y0, l.y0, l.y1, l.y1, A)); g.lineTo(bez(l.x0, l.m1, l.m2, l.x1, B), bez(l.y0, l.y0, l.y1, l.y1, B)); g.stroke();
+  g.setTransform(r, 0, 0, r, 0, 0); g.clearRect(0, 0, wide, H); g.globalCompositeOperation = "lighter"; g.lineCap = "round";
+  moving.forEach((group, kind) => {
+    for (let j = 0; j < TAIL; j++) {
+      g.strokeStyle = `rgba(${inks[kind]},${0.12 + j * 0.2})`; g.lineWidth = 0.8 + j * 0.3; g.beginPath();
+      for (const l of group) {
+        const t = (l.p + now / 1000 * l.v) % 1 - 0.03 + j * 0.006;
+        if (t + 0.006 > 0) { point(l.path, t, "moveTo"); point(l.path, t + 0.006, "lineTo"); }
+      }
+      g.stroke();
     }
-  }
-  g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "source-over"; g.drawImage(front, 0, 0);
+  });
 }
 const loop = (now) => { draw(now); raf = requestAnimationFrame(loop); };
 const start = () => { cancelAnimationFrame(raf); if (quiet.matches) draw(1200); else if (shown) raf = requestAnimationFrame(loop); };
-new ResizeObserver(() => { setup(); draw(1200); start(); }).observe(c);
-new IntersectionObserver(([e]) => { shown = e.isIntersecting; start(); }).observe(c);
+new ResizeObserver(() => { setup(); draw(1200); start(); }).observe(stage);
+new IntersectionObserver(([e]) => { shown = e.isIntersecting; start(); }).observe(stage);
 quiet.addEventListener("change", start);
 
 const button = document.getElementById("copy"), commands = document.getElementById("commands");

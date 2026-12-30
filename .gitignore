@@ -3,3 +3,5 @@
 .blood/
 __pycache__/
 /bench/ng/
+perf.data*
+*.whl
